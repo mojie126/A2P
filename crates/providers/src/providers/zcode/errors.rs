@@ -4,16 +4,23 @@ use agent2api_provider_protocol as proto;
 use agent2api_provider_sdk::RetryDecision;
 use serde_json::Value;
 
-use super::{captcha, plan};
+use super::{captcha, claim, plan};
 
 pub(super) fn classify(status: u16, body: &Value) -> proto::ErrorClass {
+    let code = upstream_code(body);
+    if version_refused(status, body) {
+        return proto::ErrorClass::Fatal {
+            status: 400,
+            message: version_refused_message(),
+            upstream_code: None,
+        };
+    }
     let raw = message(body).unwrap_or(if status == 401 {
         "凭证被上游拒绝（套餐池通道认套餐 JWT、编码套餐认访问令牌）：\
          请在「账号」页重新登录该账号"
     } else {
         "上游错误"
     });
-    let code = upstream_code(body);
     let risk_rejected = is_risk_rejection(status, body);
     if code == Some(3007) {
         captcha::note_challenge_and_require_token();
@@ -60,6 +67,33 @@ pub(super) fn retry_decision(status: u16, body: &Value) -> RetryDecision {
     RetryDecision::Default
 }
 
+/// 版本被拒：2xx、`code=0`、没有非空文案，且响应体不含任何有效载荷键。
+///
+/// 上游把不被接受的客户端版本表现为空成功响应，而不是错误状态；不单独判定
+/// 时会落成通用的「上游返回 200」。
+fn version_refused(status: u16, body: &Value) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    let Some(map) = body.as_object() else {
+        return false;
+    };
+    if body["success"] == false || upstream_code(body) != Some(0) || message(body).is_some() {
+        return false;
+    }
+    !["data", "error", "content", "choices", "result", "usage", "parts", "candidates"]
+        .iter()
+        .any(|key| map.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+fn version_refused_message() -> String {
+    format!(
+        "ZCode 上游返回空响应（200 code=0），当前请求的客户端版本（{}）可能已不被上游接受；\
+         请在提供商设置中同步最新 ZCode 版本或更新插件后重试",
+        claim::app_version()
+    )
+}
+
 fn upstream_code(body: &Value) -> Option<i64> {
     [body.get("code"), body.pointer("/error/code")]
         .into_iter()
@@ -90,5 +124,27 @@ fn is_risk_rejection(status: u16, body: &Value) -> bool {
                         .contains("request has been blocked due to unusual activity")
                 })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::version_refused;
+
+    #[test]
+    fn an_empty_success_with_zero_code_is_a_version_refusal() {
+        assert!(version_refused(200, &json!({ "code": 0, "success": true, "message": "" })));
+        assert!(version_refused(200, &json!({ "code": 0 })));
+    }
+
+    #[test]
+    fn payloads_and_errors_are_not_version_refusals() {
+        assert!(!version_refused(400, &json!({ "code": 0 })));
+        assert!(!version_refused(200, &json!({ "code": 0, "data": {"plans": []} })));
+        assert!(!version_refused(200, &json!({ "code": 0, "message": "bad version" })));
+        assert!(!version_refused(200, &json!({ "code": 1005, "message": "quota" })));
+        assert!(!version_refused(200, &json!({ "success": false, "code": 0 })));
     }
 }

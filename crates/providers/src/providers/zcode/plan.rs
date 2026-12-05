@@ -110,16 +110,14 @@ pub(super) fn build_request(
             headers.push((super::captcha::VERIFY_REGION_HEADER.to_string(), captcha_region));
         }
     }
-    let version = system_prompt::client_version().ok_or_else(|| {
-        GatewayError::with_status(500, "ZCode 套餐请求模板缺少对应的客户端版本，请更新提供商插件")
-    })?;
+    let version = super::claim::app_version();
     let mut identity = super::identity_headers(Some(ANTHROPIC_SDK_UA));
-    // 套餐推理的版本与正文模板绑定；领取页的版本设置不能单独改写这份报文。
+    // 套餐池与编码套餐共用同一份同步版本，低于内置基线时已由 `claim::app_version` 夹取。
     for (name, value) in &mut identity {
         if name.eq_ignore_ascii_case("user-agent") {
             *value = format!("ZCode/{version} {ANTHROPIC_SDK_UA}");
         } else if name.eq_ignore_ascii_case("x-zcode-app-version") {
-            *value = version.to_string();
+            *value = version.clone();
         }
     }
     headers.extend(identity);

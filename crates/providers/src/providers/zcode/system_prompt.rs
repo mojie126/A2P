@@ -46,10 +46,6 @@ fn system_data() -> Option<&'static Value> {
     SYSTEM_DATA.get_or_init(|| serde_json::from_str(SYSTEM_JSON).ok()).as_ref()
 }
 
-pub(super) fn client_version() -> Option<&'static str> {
-    system_data()?.get("clientVersion")?.as_str().filter(|value| !value.trim().is_empty())
-}
-
 pub fn official_prompt_approx_chars() -> usize {
     official_blocks_template()
         .map(|blocks| blocks.identity.chars().count() + blocks.stable.chars().count() + blocks.dynamic.chars().count())

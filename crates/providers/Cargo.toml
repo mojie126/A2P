@@ -87,6 +87,8 @@ getrandom = "0.2"
 # 小浣熊网页登录的授权地址拼接与回调解析（`office-raccoon://` 自定义协议，
 # 手拼 query 会漏编码中文 appname）
 url = "2"
+# ZCode 官方模型目录里的 `modelMatch` 是正则表达式，需带上与上游同款的大小限制
+regex = "1"
 # 桌面端 Electron safeStorage 的 AES-256-GCM 解密（chatglm / autoclaw 共用，
 # 见 `src/crypto.rs`）。与网关同一条栈：Postfix tag 拼法是 aes-gcm 的默认语义。
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }

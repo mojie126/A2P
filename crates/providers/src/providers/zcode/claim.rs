@@ -128,8 +128,11 @@ const REQUEST_TIMEOUT_MS: u64 = 15_000;
 /// | 3.17.1 | 1 条 |
 /// | 3.18.0 | 1 条 |
 ///
-/// 两条链路共用这一个版本号，默认值取两边都够用的更高版本 `3.18.0` ——
+/// 两条链路共用这一个版本号，默认值取两边都够用的更高版本 `4.0.0` ——
 /// 只满足 `billing/preview` 老门槛（3.16.1+）的版本，营销活动一条都拿不到。
+///
+/// 2026-11-28 起上游把客户端基线抬到 `4.0.0`，低于该值的同步结果统一按
+/// `4.0.0` 发送，套餐池模板版本与本值共用同一口径（见 [`super::plan`]）。
 ///
 /// 上一期（2026-10-23 的 ZCode 1024 Dev Day，5 亿 token）的门槛落在
 /// 3.16.0 → 3.16.1 之间；旧值 `3.14.0` 拿到的是一份**空列表**（`code: 0`，
@@ -140,7 +143,7 @@ const REQUEST_TIMEOUT_MS: u64 = 15_000;
 /// 空 `plans`，所以这张表要跟着官方 changelog（zcode.z.ai/cn/changelog）
 /// 一起更新；排障时也可以先用 `ZCODE_APP_VERSION` 环境变量试几个版本，
 /// 不必改代码重发版。
-pub(super) const DEFAULT_APP_VERSION: &str = "3.17.2";
+pub(super) const DEFAULT_APP_VERSION: &str = "4.0.0";
 
 /// 探测与领取的路径（参考实现 `client.ts` 的常量）
 const PREVIEW_PATH: &str = "/api/v1/zcode-plan/billing/preview";
@@ -325,6 +328,27 @@ pub async fn refresh_app_version_override(ctx: &PluginCtx) {
     }
 }
 
+/// 把版本号解析成三段数字，用于与内置基线比较。
+///
+/// 带预发布或构建后缀的写法（`4.0.0-beta.1`）拆掉后缀后参与比较，段数不是
+/// 三段时返回 `None`，调用方保留原值不做改写。
+fn semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = raw.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+/// 生效版本：低于内置基线的值统一按基线发送。
+fn clamp_version(value: String) -> String {
+    match (semver_tuple(&value), semver_tuple(DEFAULT_APP_VERSION)) {
+        (Some(current), Some(floor)) if current < floor => DEFAULT_APP_VERSION.to_string(),
+        _ => value,
+    }
+}
+
 /// 客户端版本号。
 ///
 /// 取值优先级（改之前先读）：
@@ -332,6 +356,9 @@ pub async fn refresh_app_version_override(ctx: &PluginCtx) {
 ///      （不改设置、不改代码就能试几个版本，见 [`DEFAULT_APP_VERSION`] 的表）；
 ///   2. 设置页「ZCode 客户端版本号」填的值（`settings.get` 的 `appVersion`）；
 ///   3. [`DEFAULT_APP_VERSION`] —— 编译期默认值。
+///
+/// 前两项低于 [`DEFAULT_APP_VERSION`] 时按基线发送，避免存量设置继续把
+/// 已被上游拒绝的旧版本写进请求。
 ///
 /// 第 2 项存在的理由：上游的门槛随每期活动上移，而**落后时的表现是空列表
 /// 而不是报错**（见 [`DEFAULT_APP_VERSION`] 的实测表）。有这一格之后，
@@ -341,12 +368,12 @@ pub fn app_version() -> String {
     if let Ok(value) = std::env::var("ZCODE_APP_VERSION") {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            return clamp_version(trimmed.to_string());
         }
     }
     if let Ok(guard) = version_override().lock() {
         if let Some(value) = guard.as_ref() {
-            return value.clone();
+            return clamp_version(value.clone());
         }
     }
     DEFAULT_APP_VERSION.to_string()
@@ -862,5 +889,24 @@ mod captcha_config_vectors {
         );
         assert!(parse_captcha_config(&json!({"data": {"configs": {}} })).is_none());
         assert!(parse_captcha_config(&json!({})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod app_version_floor_tests {
+    use super::{clamp_version, DEFAULT_APP_VERSION};
+
+    #[test]
+    fn versions_below_the_floor_are_clamped() {
+        assert_eq!(clamp_version("3.17.2".to_string()), DEFAULT_APP_VERSION);
+        assert_eq!(clamp_version("3.18.2".to_string()), DEFAULT_APP_VERSION);
+        assert_eq!(clamp_version("4.0.0-beta.1".to_string()), "4.0.0-beta.1");
+    }
+
+    #[test]
+    fn newer_versions_are_kept() {
+        assert_eq!(clamp_version("4.0.0".to_string()), "4.0.0");
+        assert_eq!(clamp_version("4.1.2".to_string()), "4.1.2");
+        assert_eq!(clamp_version("5.0".to_string()), "5.0");
     }
 }

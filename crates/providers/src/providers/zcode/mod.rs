@@ -175,8 +175,8 @@ impl Provider for ZcodeProvider {
                 stateful: false,
                 // 上游没有续期协议（见模块头第 1 条）—— 声称支持会每轮白跑
                 refresh: false,
-                // 静态模型表，没有远程目录
-                model_refresh: false,
+                // 官方远程目录（静态表兜底，见 `models` 的模块头）
+                model_refresh: true,
                 // 套餐余额（billing + 监控两条通道）
                 usage: true,
                 // 每日赠送套餐活动恢复，参与每日签到（运行期开关见
@@ -415,21 +415,57 @@ impl Provider for ZcodeProvider {
 
     // ── 目录 ──────────────────────────────────────────────────
 
-    /// 静态模型表（两地共用一份，见 `models.rs` 的模块头）。
+    /// 当前模型目录：远程缓存优先，静态表兜底（见 `models.rs` 的模块头）。
     ///
-    /// 本家**没有**远程目录：`model_refresh` 恒 false，界面不给这家渲染
-    /// 「刷新模型清单」按钮。所以这里不走默认实现的 `meta().default_models`，
-    /// 而是按地区现取 —— 两个实例共用一份表，但显式一点更好读。
+    /// 目录按账号缓存并在地区内合并；账号为空时回静态兜底，供宿主聚合展示。
     fn models<'a>(
         &'a self,
-        _ctx: &'a PluginCtx,
-        _account: &'a str,
+        ctx: &'a PluginCtx,
+        account: &'a str,
     ) -> SendFuture<'a, proto::ModelList> {
         Box::pin(async move {
-            Ok(proto::ModelList {
-                models: models::list(self.region),
-                meta: proto::CatalogMeta::default(),
-            })
+            if account.trim().is_empty() {
+                return Ok(models::snapshot(self.region, PLAN_CODING));
+            }
+            let plan = match crate::store::record(ctx, self.region.provider_id(), account).await {
+                Ok(record) if !record.is_null() => plan_of(&record),
+                _ => PLAN_CODING,
+            };
+            Ok(models::aggregate(self.region, plan))
+        })
+    }
+
+    /// 刷新官方远程目录；失败保留旧缓存与静态兜底。
+    fn refresh_models<'a>(
+        &'a self,
+        ctx: &'a PluginCtx,
+        account: &'a str,
+        force: bool,
+    ) -> SendFuture<'a, proto::RefreshOutcome> {
+        Box::pin(async move { Ok(models::refresh(ctx, self.region, account, force).await) })
+    }
+
+    /// 宿主只接收与刷新结果同行的真实远程快照。
+    fn refresh_models_snapshot<'a>(
+        &'a self,
+        ctx: &'a PluginCtx,
+        account: &'a str,
+        force: bool,
+    ) -> SendFuture<'a, Value> {
+        Box::pin(async move {
+            let outcome = self.refresh_models(ctx, account, force).await?;
+            let mut result = serde_json::to_value(&outcome)
+                .map_err(|_| "刷新结果无法序列化".to_string())?;
+            if outcome.refreshed {
+                let plan = match crate::store::record(ctx, self.region.provider_id(), account).await {
+                    Ok(record) if !record.is_null() => plan_of(&record),
+                    _ => PLAN_CODING,
+                };
+                let list = models::aggregate(self.region, plan);
+                result["models"] = serde_json::json!(list.models);
+                result["meta"] = serde_json::json!(list.meta);
+            }
+            Ok(result)
         })
     }
 

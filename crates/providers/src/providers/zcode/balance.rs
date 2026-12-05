@@ -347,6 +347,45 @@ pub(super) async fn billing_channel(
     Ok(normalize(data))
 }
 
+/// 供模型目录刷新读取原始账单（只认套餐令牌通道，不做监控回落）。
+///
+/// 目录里的 Start Plan 模型范围来自账单的 `plans[].entitlements` 与
+/// `balances[].capabilities`，需要未归一化的上游原文；归一化后的 `plans`
+/// 已丢掉这些字段。
+pub(super) async fn billing_raw(
+    ctx: &PluginCtx,
+    region: Region,
+    account_id: &str,
+) -> Result<Value, GatewayError> {
+    let record = crate::store::record(ctx, region.provider_id(), account_id).await?;
+    if record.is_null() {
+        return Err(GatewayError::with_status(
+            404,
+            "找不到该 ZCode 账号".to_string(),
+        ));
+    }
+    let jwt = record
+        .get("jwt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if jwt.is_empty() {
+        return Err(crate::errors::usage_not_configured(
+            &format!("ZCode {}", region.label()),
+            "Coding Plan JWT",
+        ));
+    }
+    let proxy = crate::store::pick(&record, &["proxy"])
+        .is_empty()
+        .then_some(record.get("proxy"))
+        .flatten()
+        .and_then(|value| serde_json::from_value::<ResolvedProxy>(value.clone()).ok());
+    let device_mid = device_mid_of(ctx, region, account_id, &record).await;
+    let value = billing_channel(region, &jwt, device_mid.as_deref(), proxy.as_ref()).await?;
+    Ok(value.get("raw").cloned().unwrap_or(Value::Null))
+}
+
 /// 上游 `data` → 账号页的统一形状。
 ///
 /// 纯函数（不碰网络、不碰时钟以外的东西），因此这里能逐条对齐官方的三处语义
