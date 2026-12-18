@@ -1,10 +1,11 @@
 //! ZCode 的模型清单：官方远程目录为主，静态表兜底（两地共用一份兜底）。
 //!
 //! ── 远程目录从哪来 ──────────────────────────────────────────
-//! 国内版：`GET /api/v1/client/configs` 取 `data.configs.builtin_provider_config_json`，
-//! 只接受固定官方 CDN `cdn-zcode.z.ai` 下的地址；国际版：官方公开配置
-//! `zai-org/ZCode` 的 `zcode-builtin.json`。两份文档都按套餐通道筛模型，
-//! 规则里的 `modelMatch` 是正则，解析时带大小限制。
+//! 两地同一条链路：`GET /api/v1/client/configs` 取
+//! `data.configs.builtin_provider_config_json`，只接受固定官方 CDN
+//! `cdn-zcode.z.ai` 下的地址，再按套餐通道筛模型，规则里的 `modelMatch`
+//! 是正则，解析时带大小限制。国际版不再直连 GitHub 仓库 —— 那条路径在
+//! 境外网络会被阻断（实测超时），官方实现也早已改为本链路。
 //!
 //! ── 静态表与进程内缓存 ──────────────────────────────────────
 //! 未取得远程目录、网络失败或账号尚未刷新时回落到本文件的常量表，
@@ -248,11 +249,8 @@ fn find(model: &str) -> Option<&'static Spec> {
 const CATALOG_TTL_MS: i64 = 10 * 60_000;
 /// 客户端配置与模型配置下载超时。
 const CATALOG_TIMEOUT_MS: u64 = 15_000;
-/// 国内版官方模型配置只允许来自这个固定 CDN。
+/// 官方模型配置只允许来自这个固定 CDN（两地共用）。
 const CDN_ORIGIN: &str = "https://cdn-zcode.z.ai";
-/// 国际版官方公开客户端配置（与上游同源）。
-const INTL_PUBLIC_CONFIG: &str =
-    "https://raw.githubusercontent.com/zai-org/ZCode/main/config/provider/zcode-builtin.json";
 
 /// 进程内远程目录：按账号分开缓存。
 ///
@@ -480,95 +478,93 @@ pub async fn refresh(
     proto::RefreshOutcome::refreshed(count)
 }
 
-/// 取官方配置文档：国内版经客户端配置下发的固定 CDN，国际版读公开配置。
+/// 取官方配置文档：两地都经官方客户端配置接口下发固定 CDN 地址，再下载。
+///
+/// ── 国际版为什么不再读 GitHub ────────────────────────────────
+/// 旧实现直连 `raw.githubusercontent.com` 的官方仓库，那条路径在境外网络里
+/// 会被阻断（真机实测部署环境超时 12 秒、HTTP 000），而 z.ai 官方域名畅通 ——
+/// 症状是国际版每次刷新目录都报「连接上游超时」。官方实现早已改为与国内版
+/// 同一条两段式链路（`zcode.z.ai/api/v1/client/configs` 下发 CDN 地址），
+/// 本函数对齐它，两地只差第一步请求的来源。
 async fn fetch_document(region: Region, record: &Value, version: &str) -> Result<Value, String> {
     let proxy = account_proxy(record);
-    match region {
-        Region::Cn => {
-            let url = format!(
-                "{}/api/v1/client/configs?app_version={}&platform={}",
-                region.zcode_origin(),
-                claim::urlencode(version),
-                claim::urlencode(claim::platform())
-            );
-            let headers = super::identity_headers(None);
-            let response = send_raw(
-                "GET",
-                &url,
-                None,
-                &headers,
-                proxy.as_ref(),
-                Some(CATALOG_TIMEOUT_MS),
-            )
-            .await
-            .map_err(|error| format!("ZCode 客户端配置请求失败：{}", crate::http::describe(&error)))?;
-            if !response.ok {
-                return Err(format!("ZCode 客户端配置返回 HTTP {}", response.status));
-            }
-            let payload = response.payload.unwrap_or(Value::Null);
-            let raw = payload
-                .pointer("/data/configs/builtin_provider_config_json")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| "ZCode 未返回官方模型配置地址".to_string())?;
-            let url = url::Url::parse(raw)
-                .map_err(|_| "ZCode 模型配置地址无效".to_string())?;
-            if url.scheme() != "https"
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.origin().ascii_serialization() != CDN_ORIGIN
-                || url.fragment().is_some()
-            {
-                return Err("ZCode 模型配置超出固定官方 CDN".to_string());
-            }
-            let response = send_raw(
-                "GET",
-                url.as_str(),
-                None,
-                &[],
-                proxy.as_ref(),
-                Some(CATALOG_TIMEOUT_MS),
-            )
-            .await
-            .map_err(|error| {
-                format!("ZCode 官方模型配置下载失败：{}", crate::http::describe(&error))
-            })?;
-            if !response.ok {
-                return Err(format!("ZCode 官方模型配置下载失败（HTTP {}）", response.status));
-            }
-            let value = response.payload.unwrap_or(Value::Null);
-            value
-                .is_object()
-                .then_some(value)
-                .ok_or_else(|| "ZCode 官方模型配置不是有效 JSON".to_string())
-        }
-        Region::Intl => {
-            let response = send_raw(
-                "GET",
-                INTL_PUBLIC_CONFIG,
-                None,
-                &[],
-                proxy.as_ref(),
-                Some(CATALOG_TIMEOUT_MS),
-            )
-            .await
-            .map_err(|error| {
-                format!("ZCode 国际版官方模型配置读取失败：{}", crate::http::describe(&error))
-            })?;
-            if !response.ok {
-                return Err(format!(
-                    "ZCode 国际版官方模型配置读取失败（HTTP {}）",
-                    response.status
-                ));
-            }
-            let value = response.payload.unwrap_or(Value::Null);
-            value
-                .is_object()
-                .then_some(value)
-                .ok_or_else(|| "ZCode 国际版官方模型配置不是有效 JSON".to_string())
-        }
+    // 两地共用同一个 zcode 平面主机（见 `region::zcode_origin`）与同一套客户端身份头，
+    // 只有 `provider` 归属不同（各自套餐由后续 provider 规则区分），故端点只有一处拼接。
+    let endpoint = format!(
+        "{}/api/v1/client/configs?app_version={}&platform={}",
+        region.zcode_origin(),
+        claim::urlencode(version),
+        claim::urlencode(claim::platform())
+    );
+    let headers = super::identity_headers(None);
+    let response = send_raw(
+        "GET",
+        &endpoint,
+        None,
+        &headers,
+        proxy.as_ref(),
+        Some(CATALOG_TIMEOUT_MS),
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "ZCode {}客户端配置请求失败：{}",
+            region.label(),
+            crate::http::describe(&error)
+        )
+    })?;
+    if !response.ok {
+        return Err(format!(
+            "ZCode {}客户端配置返回 HTTP {}",
+            region.label(),
+            response.status
+        ));
     }
+    let payload = response.payload.unwrap_or(Value::Null);
+    let raw = payload
+        .pointer("/data/configs/builtin_provider_config_json")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("ZCode {}未返回官方模型配置地址", region.label()))?;
+    let url = url::Url::parse(raw)
+        .map_err(|_| format!("ZCode {}模型配置地址无效", region.label()))?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.origin().ascii_serialization() != CDN_ORIGIN
+        || url.fragment().is_some()
+    {
+        return Err(format!("ZCode {}模型配置超出固定官方 CDN", region.label()));
+    }
+    let response = send_raw(
+        "GET",
+        url.as_str(),
+        None,
+        &[],
+        proxy.as_ref(),
+        Some(CATALOG_TIMEOUT_MS),
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "ZCode {}官方模型配置下载失败：{}",
+            region.label(),
+            crate::http::describe(&error)
+        )
+    })?;
+    if !response.ok {
+        return Err(format!(
+            "ZCode {}官方模型配置下载失败（HTTP {}）",
+            region.label(),
+            response.status
+        ));
+    }
+    let value = response.payload.unwrap_or(Value::Null);
+    value
+        .is_object()
+        .then_some(value)
+        .ok_or_else(|| format!("ZCode {}官方模型配置不是有效 JSON", region.label()))
 }
 
 fn account_proxy(record: &Value) -> Option<ResolvedProxy> {
