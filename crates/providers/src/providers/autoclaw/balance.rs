@@ -194,6 +194,29 @@ pub(super) async fn query_usage(
     Ok(document)
 }
 
+/// 只读总余额（签到到账核对用）：读 v2 钱包的 `total_balance`，非致命错误退回 None。
+///
+/// 与 [`query_points`] 共用同一路径与凭证，但只取一个数、且把「网络抖动」与
+/// 「登录态失效」区分开：前者退 None（不阻断核对），后者向上抛。
+pub(super) async fn read_total_balance(
+    credentials: &AutoClawCredentials,
+) -> Result<Option<f64>, GatewayError> {
+    let payload = match userapi_get(credentials, POINTS_WALLET_PATH, "积分查询").await {
+        Ok(payload) => payload,
+        Err(error) if error.status_code == 401 => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    if let Some(code) = payload.get("code").and_then(Value::as_i64) {
+        if AUTH_EXPIRED_CODES.contains(&code) {
+            return Err(GatewayError::with_status(401, "登录态已过期，无法查询积分"));
+        }
+    }
+    Ok(payload
+        .get("data")
+        .and_then(|data| data.get("total_balance"))
+        .and_then(|value| number_or_null(Some(value))))
+}
+
 /// 查询积分钱包（源实现 `queryPoints`：v2 主链路 → v1 兜底 → expiring 附加）。
 ///
 /// 返回 `{totalBalance, wallets, expiring, raw}`。

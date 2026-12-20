@@ -174,23 +174,6 @@ pub async fn inspect_credentials(
     }))
 }
 
-/// 今天的活动福利到账状态（签到链路用；未到账不因窗口不完整而报错）。
-pub async fn today_reward(
-    ctx: &PluginCtx,
-    region: Region,
-    account_id: &str,
-) -> Result<Value, GatewayError> {
-    let report = inspect(ctx, region, account_id).await?;
-    if report.get("granted").and_then(Value::as_bool) == Some(true) {
-        return Ok(report);
-    }
-    Ok(json!({
-        "granted": false,
-        "grantDate": report.get("grantDate").cloned().unwrap_or(json!(beijing::today_key())),
-    }))
-}
-
-/// 触发一次「登录活跃」（客户端启动同款 user-info），供活动领取复核使用
 /// 触发一次「登录活跃」（客户端启动同款 user-info），供活动领取复核使用
 pub async fn activate_credentials(
     credentials: &credentials::AutoClawCredentials,
@@ -218,8 +201,29 @@ fn entry_detail(entry: &Value) -> Value {
     })
 }
 
+/// 拉一次积分收入流水（只取入账方向），供签到到账核对复用同一份读数。
+///
+/// 与 [`inspect_credentials`] 走同一个 `LEDGERS_PATH` 与凭证；区别是这里返回
+/// **原始 entries**（核对需要逐笔指纹做差集），而 `inspect_credentials` 返回聚合。
+pub(super) async fn fetch_income_entries(
+    credentials: &credentials::AutoClawCredentials,
+) -> Result<Vec<Value>, GatewayError> {
+    let payload = userapi_get(credentials, LEDGERS_PATH, "积分流水查询").await?;
+    if let Some(code) = payload.get("code").and_then(Value::as_i64) {
+        if super::balance::is_auth_expired_code(code) {
+            return Err(GatewayError::with_status(401, "登录态已过期，无法核对积分流水"));
+        }
+    }
+    Ok(payload
+        .get("data")
+        .and_then(|data| data.get("entries"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
 /// 一笔流水的入账日期（`metadata.grant_date`，缺失给空串）
-fn grant_date(entry: &Value) -> &str {
+pub(super) fn grant_date(entry: &Value) -> &str {
     entry
         .get("metadata")
         .and_then(|metadata| metadata.get("grant_date"))
@@ -231,7 +235,7 @@ fn grant_date(entry: &Value) -> &str {
 ///
 /// 判据见模块头：`event_type` 命中活动前缀（含 Weekly Perks），
 /// 缺失时退回 `activity_id` 前缀兜底。
-fn is_reward(entry: &Value) -> bool {
+pub(super) fn is_reward(entry: &Value) -> bool {
     let metadata = match entry.get("metadata") {
         Some(metadata) => metadata,
         None => return false,

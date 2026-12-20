@@ -60,6 +60,8 @@ pub mod callback_server;
 pub mod campaigns;
 pub mod catalog;
 pub mod checkin;
+pub mod checkin_card;
+pub mod checkin_observe;
 pub mod credentials;
 pub mod login;
 pub mod models;
@@ -1164,19 +1166,30 @@ fn checkin_report_of(claim: &Value) -> proto::CheckinReport {
         .get("alreadyCompleted")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let outcome = if success {
-        proto::CheckinOutcome::Claimed
-    } else if already || text.contains("已签") || text.contains("已领") {
-        proto::CheckinOutcome::Done
-    } else if text.contains("没有可") || text.contains("活动未") {
-        proto::CheckinOutcome::Inactive
-    } else {
-        proto::CheckinOutcome::Failed
+    // 新口径直接给出 outcome（card+task+到账核对折算后的最终结论），优先采纳；
+    // 缺省时回落到旧口径的文本启发式。
+    let outcome = match claim.get("outcome").and_then(Value::as_str) {
+        Some("claimed") => proto::CheckinOutcome::Claimed,
+        Some("done") => proto::CheckinOutcome::Done,
+        Some("ineligible") => proto::CheckinOutcome::Ineligible,
+        Some("inactive") | Some("pending") => proto::CheckinOutcome::Inactive,
+        Some("failed") => proto::CheckinOutcome::Failed,
+        Some(_) | None if success => proto::CheckinOutcome::Claimed,
+        _ if already || text.contains("已签") || text.contains("已领") => {
+            proto::CheckinOutcome::Done
+        }
+        _ if text.contains("没有可") || text.contains("活动未") => proto::CheckinOutcome::Inactive,
+        _ => proto::CheckinOutcome::Failed,
     };
+    let streak = claim
+        .get("streak")
+        .and_then(Value::as_u64)
+        .and_then(|days| u32::try_from(days).ok())
+        .filter(|days| *days > 0);
     proto::CheckinReport {
         outcome,
         credit,
-        streak: None,
+        streak,
         message,
     }
 }

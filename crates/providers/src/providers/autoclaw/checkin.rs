@@ -1,66 +1,31 @@
-//! AutoClaw 的每日签到（移植来源：AutoClaw 桌面端的「每日签到」Banner 链路）。
+//! AutoClaw 的每日签到：**2.6 连续签到卡片 + 旧版 daily_signin 双链路并行领取**，
+//! 领取后回查官方状态并核对钱包余额与积分收入流水，避免「接口报成功但没到账」
+//! 被误报成签到成功，也避免凌晨服务端尚未跨日时误锁整天。
 //!
-//! ── 上游是什么（无参考项目可抄，从客户端产物里挖出来的）──────────
-//! 老项目 `D:\APP\AutoClaw\autoclaw-local-proxy` **没有签到**（它的全部接口只有
-//! 账号管理、积分钱包、订阅查询与模型转发），所以这一份不是移植，而是按客户端实现重写：
-//! 接口从安装包 `D:\Program Files\AutoClaw\resources\app.asar` 里读出并实测确认。
+//! ── 移植来源 ────────────────────────────────────────────────
+//! 对齐上游 WASM `3afa98d`（2026-12-01）的 `checkin.rs`。WASM 用同步 `client`，
+//! 本原生实现改为 `async`（`send_raw` / 台账都是异步），状态机语义逐条照搬。
 //!
-//! 桌面端首页侧栏有一个「每日签到」Banner，点击后走通用任务接口：
+//! ── 两条链路 ────────────────────────────────────────────────
+//!   * **2.6 连续签到卡片**（`checkin_card`）：`/asset-operation/api/v1/checkin/{card,claim}`，
+//!     给「连续天数 × 每日奖励」，是 2.6 客户端新增的奖励；
+//!   * **旧版 daily_signin**：`POST autoclaw-task-complete` 的 `daily_signin` 任务，
+//!     老客户端与网页端的每日签到奖励。
+//! 两者是**两笔独立奖励**，都领；任何一条报「已领」就做一次到账核对。
 //!
-//! ```text
-//! POST {userapi}/autoclaw-proxy/proxy/autoclaw-task-complete
-//! body: {"task_id":"daily_signin"}
-//! → {"data":{"already_completed":true,"reward_points":0,"success":false,
-//!            "task_id":"daily_signin"}}
-//! ```
+//! ── 到账核对与幂等 ──────────────────────────────────────────
+//! 领取结果不可全信：签到前先抓一次「余额 + 收入流水指纹」基线，领取后由
+//! `checkin_observe` 做差确认积分真的进了账；不确定时把观察窗口写进台账（`creditWatch`），
+//! 下一轮复核。`inFlightUntil` / `retryAt` 防止并发与频繁重试，`card.requestId`
+//! 保证提交幂等（进程重启后对同一笔仍用同一个 client_request_id）。
 //!
-//! 三个要点：
-//!   1. **不是签到专用接口** —— `autoclaw-task-complete` 是「完成客户端任务」的
-//!      通用入口，`daily_signin` 只是其中一个 task_id（同级的还有
-//!      `daily_inspiration_center` / `upgrade_pc_app`）。所以请求体只有一个字段。
-//!   2. **HTTP 200 + body 里的成功标记**：实测（2026-09-19）当天已签到时返回
-//!      HTTP 200、`success: false`、`already_completed: true`、`reward_points: 0`。
-//!      判「签到成功」要看 `reward_points > 0`（或 `success === true`），
-//!      **不能只看 HTTP 状态码** —— 那会把「今天已领过」当成一次成功领取。
-//!   3. 上游是**按天幂等**的：重复调用不会重复入账，返回「已领取」。
+//! ── 活动福利（Weekly Perks / 登录奖励等「活跃即发」活动）──────
+//! 这类活动没有领取接口、由服务端在账号登录活跃时自动入账（见 `promotion`
+//! 模块头）。签到完成后读一次积分流水，今天还没到账就顺带打一次 `user-info`
+//! （客户端启动同款「登录」动作）触发发放，复核后把状态放进 `promotionReward`。
 //!
-//! ── 为什么复用积分与订阅那套请求封装 ─────────────────────────
-//! 同一个 userapi 域、同一套 `X-Auth-Sign` 签名头（`refresh::signed_auth_headers`）、
-//! 同一份超时口径。因此这里直接用 `balance.rs` 里那两个 `userapi_post` /
-//! `userapi_get` 的对等实现 —— 但它们目前是 `balance.rs` 的私有函数。
-//! **不复制**（复制会让 appId/appKey、时间戳单位与品牌头分叉，而签名一旦分叉
-//! 就是稳定 400002），改为把它们提升为 `pub(super)` 供本模块调用。
-//!
-//! ── claim 形状与其他两家对齐 ───────────────────────────────
-//! `billing::checkin` 的汇总只认 `{success, msg}` 两个字段（见那里的 `succeeded`
-//! 统计）。本模块返回同一形状，于是工作流/日志/界面三处的口径与 WorkBuddy、
-//! 小浣熊完全一致，不需要为第三家再加分支。
-//!
-//! ── 活动福利（Weekly Perks / 登录奖励等「活跃即发」活动，2026-10 加）──
-//! 这类活动没有领取接口、由服务端在账号**登录活跃**时自动入账。签到链的做法：
-//! 签到完成后读一次积分流水，**今天还没到账**就顺带打一次「登录」接口
-//! （`POST /userapi/v1/user-info`，客户端每次启动都会打的那个），复核之后把
-//! 状态放进 `promotionReward` 字段（读侧实现见 `promotion` 模块头）。
-//!
-//! ── 为什么触发动作是 user-info（2026-10-15 实测，别改回刷新 token）──
-//! M10W3 活动（10.15-10.21 一次性 20000；10.15-10.25 每日 500/800）当天逐条
-//! 测过：签到本身、`refresh` 的 force 刷新（含带调高的 X-Version）、home-fetch
-//! 都**不触发**发放；只有 user-info 打下去，20000 + 500 立刻入账（国际版是
-//! 800，没有 20000 档）。user-info 是客户端启动时的固定动作，服务端把「登录」
-//! 的判据挂在它上面（流水元数据 `event_type: autoclaw_user_active`）。
-//! 版本无关（X-Version 1.18.5 照发）、幂等（重复调用不重复入账）。
-//!
-//! user-info 只需要 access token（不需要 refreshToken），也就没有 token 轮换
-//! 这类副作用 —— 比原来的「强制刷新」触发更干净、覆盖面更大。失败只记日志、
-//! 不阻断签到（活动福利是附加收益，见 `attach_today_reward` 的兜底说明）。
-//!
-//! 已到账时**不触发**（用户当天开过客户端就已经拿到，这里的调用次数零浪费）。
-//!
-//! ── 为什么带一个只读的任务列表调用 ─────────────────────────
-//! `GET autoclaw-task-list` 能拿到所有任务的完成状态。它在**签到失败时**提供
-//! 归因：拿不到列表说明登录态有问题，能拿到而 `daily_signin` 已完成，则说明
-//! 是「今天已签到」而不是「接口坏了」。因此只在需要解释失败时才拉它，
-//! 正常路径不多花一次往返。
+//! ── 硬约束 ──────────────────────────────────────────────────
+//! release 是 `panic=abort`：零 unwrap/expect/panic。
 
 use std::time::Duration;
 
@@ -68,23 +33,30 @@ use serde_json::{json, Value};
 
 use agent2api_provider_sdk::PluginCtx;
 
+use crate::beijing;
 use crate::errors::GatewayError;
 use crate::logging;
 
-use super::balance::{userapi_get, userapi_post};
-use super::credentials;
+use super::balance::{self, userapi_get, userapi_post};
+use super::checkin_card::{self, CardPart};
+use super::checkin_observe::{
+    check_watch_gain, observe_credit_arrival, snapshot_income, CreditObservation,
+};
+use super::credentials::{self, AutoClawCredentials};
 use super::promotion;
 use super::region::Region;
 
-/// 每日签到任务的 id（源实现 `DAILY_SIGNIN_TASK_ID`）
-const DAILY_SIGNIN_TASK_ID: &str = "daily_signin";
+/// 签到台账的 kind（按账号存放，跨轮持久）。
+const KIND: &str = "autoclawDailySignin";
 
-/// 触发「登录活跃」后、复核活动福利到账前等的一拍。
-///
-/// 实测（2026-10-15）：user-info 打下去 → 服务端入账（流水 occurred_at）在同一
-/// 秒内（20000 + 500 两笔同秒）。签到本身耗时通常已覆盖一部分等待，所以这里
-/// 只补 1.5 秒再复核 —— 复核不到也不影响结论（下一次签到/查询会看到，活动福利
-/// 按天入账、当天都在流水里）。
+/// 失败 / 未确认后的重试间隔与观察窗口上限。
+const RETRY_DELAY_MS: i64 = 600_000;
+const WATCH_TIMEOUT_MS: i64 = 1_800_000;
+
+/// 提交任务前把 `inFlightUntil` 推到「现在 + 120 秒」，防并发重复提交。
+const INFLIGHT_MS: i64 = 120_000;
+
+/// 触发「登录活跃」后、复核活动福利到账前等的一拍（实测同秒内入账）。
 const PROMOTION_SETTLE_MS: u64 = 1500;
 
 /// 签到接口路径（源实现 `completeClientTask`）
@@ -95,104 +67,117 @@ const TASK_LIST_PATH: &str = "/autoclaw-proxy/proxy/autoclaw-task-list";
 
 /// 「登录」接口路径（客户端启动同款：`withWebInfo` 的 user-info）。
 ///
-/// 活动福利的发放钩子挂在它上面（见模块头「为什么触发动作是 user-info」）。
+/// 活动福利的发放钩子挂在它上面（见模块头「活动福利」）。
 pub(super) const USER_INFO_PATH: &str = "/userapi/v1/user-info";
 
-/// AutoClaw 账号的每日签到（**含活动福利触发与附加**）。
+/// 每日签到任务的 id（源实现 `DAILY_SIGNIN_TASK_ID`）
+const DAILY_SIGNIN_TASK_ID: &str = "daily_signin";
+
+/// 旧版任务维度的领取结果（与 [`CardPart`] 同构）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TaskPart {
+    Claimed {
+        credit: Option<i64>,
+        streak: Option<u32>,
+        server_verified: bool,
+    },
+    Done {
+        credit: Option<i64>,
+        streak: Option<u32>,
+    },
+    Inactive,
+    Pending {
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+impl TaskPart {
+    fn is_claimed(&self) -> bool {
+        matches!(self, Self::Claimed { .. })
+    }
+
+    fn credit(&self) -> Option<i64> {
+        match self {
+            Self::Claimed { credit, .. } | Self::Done { credit, .. } => *credit,
+            _ => None,
+        }
+    }
+
+    fn streak(&self) -> Option<u32> {
+        match self {
+            Self::Claimed { streak, .. } | Self::Done { streak, .. } => *streak,
+            _ => None,
+        }
+    }
+
+    fn summary(&self) -> Option<String> {
+        match self {
+            Self::Claimed { credit, streak, .. } => {
+                let mut text = match credit {
+                    Some(points) if *points > 0 => format!("每日签到 +{points}"),
+                    _ => "每日签到已领取".to_string(),
+                };
+                if let Some(days) = streak.filter(|days| *days > 0) {
+                    text.push_str(&format!(" · 连续 {days} 天"));
+                }
+                Some(text)
+            }
+            Self::Done { credit, .. } => Some(match credit {
+                Some(points) if *points > 0 => format!("每日签到已领（+{points}）"),
+                _ => "每日签到今日已领".to_string(),
+            }),
+            Self::Inactive => None,
+            Self::Pending { message } | Self::Failed { message } => Some(message.clone()),
+        }
+    }
+
+    fn to_detail(&self) -> Value {
+        match self {
+            Self::Claimed {
+                credit,
+                streak,
+                server_verified,
+            } => json!({
+                "outcome": "claimed",
+                "credit": credit,
+                "streak": streak,
+                "serverVerified": server_verified,
+            }),
+            Self::Done { credit, streak } => json!({
+                "outcome": "done",
+                "credit": credit,
+                "streak": streak,
+            }),
+            Self::Inactive => json!({ "outcome": "inactive" }),
+            Self::Pending { message } => json!({ "outcome": "pending", "msg": message }),
+            Self::Failed { message } => json!({ "outcome": "failed", "msg": message }),
+        }
+    }
+}
+
+/// 两条链路折算后的统一报告。
+struct MergedReport {
+    outcome: &'static str,
+    credit: Option<i64>,
+    streak: Option<u32>,
+    message: String,
+    retry_at: Option<i64>,
+    verified: bool,
+}
+
+/// AutoClaw 账号的每日签到（含 2.6 卡片、旧版任务、到账核对与活动福利）。
 ///
-/// 返回 `{success, msg, ...}` —— `success` 的口径是「**本次真的领到了积分**」，
-/// 而不是「HTTP 通了」。今天已领过时 `success: false` 且 msg 说明原因；
-/// 前端把这条当 warn 提示显示（与 WorkBuddy 的「今天已签到」同一处理）。
-///
-/// `region` 决定账号在哪一家的记录里找、请求打哪个 userapi 域：两地的任务体系
-/// 各自独立（同一套接口路径、两个站点），不能跨地区查。
-///
-/// ── 执行顺序（活动福利见模块头）──────────────────────────────
-///   1. **签到先行**：task-complete 的成败就是这条结果行的成败（账号不存在 /
-///      凭证失效等在这里直接返回错误，不做多余的查询与触发）；
-///   2. 读一次积分流水，判断今天的活动福利是否已到账（只读）；
-///   3. 未到账 → 打一次「登录」接口（user-info）—— **已到账不触发**，
-///      用户当天开过客户端时这里零副作用；签到耗时已充当服务端发放延迟的
-///      一部分，触发后再等一拍复核一次。
+/// 返回 `{success, msg, rewardPoints, alreadyCompleted, streak, card, task, promotionReward}`，
+/// 其中 `success` 的口径是「**本次真的领到了积分**」而不是 HTTP 通。
 pub async fn claim_daily_signin(
     ctx: &PluginCtx,
     region: Region,
     account_id: &str,
 ) -> Result<Value, GatewayError> {
-    let claim = run_daily_signin(ctx, region, account_id).await?;
-
-    let mut reward = promotion::today_reward(ctx, region, account_id)
-        .await
-        .unwrap_or(Value::Null);
-    let granted = reward.get("granted").and_then(Value::as_bool) == Some(true);
-
-    if !granted && trigger_login_active(ctx, region, account_id).await {
-        tokio::time::sleep(Duration::from_millis(PROMOTION_SETTLE_MS)).await;
-        if let Ok(retry) = promotion::today_reward(ctx, region, account_id).await {
-            reward = retry;
-        }
-    }
-    Ok(attach_today_reward(claim, reward))
-}
-
-/// 触发一次「登录活跃」—— 打 user-info（客户端启动同款「登录」动作），
-/// 让服务端把今天的活动福利发出来。
-///
-/// ── 为什么是 user-info 而不是刷新 token ─────────────────────
-/// 见模块头「为什么触发动作是 user-info」：它是服务端「登录即发」的钩子
-/// （2026-10-15 实测：只有它能让 20000 + 500 立刻入账，refresh / home-fetch
-/// 都不行），且只带 access token、不涉及 token 轮换 —— 比强制刷新更干净。
-///
-/// ── 返回值与容错 ────────────────────────────────────────────
-/// 返回是否**成功**打出了这次登录（调用方据此决定要不要多等一拍复核）。
-/// 失败（没有可用凭证 / 网络问题 / 登录态失效）只记日志并返回 false ——
-/// 活动福利是附加收益，绝不因它把一次真签到判成失败。
-async fn trigger_login_active(ctx: &PluginCtx, region: Region, account_id: &str) -> bool {
-    // 与签到同一判据：非空 id 必须命中记录，否则不该拿桌面端登录态去打
-    let record = match super::balance::record_for(region, ctx, account_id).await {
-        Ok(record) => record,
-        Err(_) => None,
-    };
-    if !account_id.is_empty() && record.is_none() {
-        return false;
-    }
-    let Ok(credentials) = credentials::snapshot_for(record.as_ref(), region) else {
-        return false;
-    };
-    if credentials.token.trim().is_empty() {
-        logging::verbose(
-            "[AutoClaw]",
-            &format!("账号 {account_id} 没有可用凭证，跳过活动福利触发"),
-        );
-        return false;
-    }
-    // body 与客户端 `withWebInfo` 一致：source_id + device_id（device_id 可能为空串）
-    let body = json!({ "source_id": "autoclaw", "device_id": credentials.device_id });
-    match userapi_post(&credentials, USER_INFO_PATH, &body, "登录").await {
-        Ok(_) => {
-            logging::verbose(
-                "[AutoClaw]",
-                &format!("账号 {account_id} 已触发登录（user-info），复核活动福利"),
-            );
-            true
-        }
-        Err(error) => {
-            logging::verbose(
-                "[AutoClaw]",
-                &format!("账号 {account_id} 活动福利触发失败: {}", error.message),
-            );
-            false
-        }
-    }
-}
-
-/// 签到任务本身（原主体；活动福利的触发与附加在外面那层包装里）。
-async fn run_daily_signin(
-    ctx: &PluginCtx,
-    region: Region,
-    account_id: &str,
-) -> Result<Value, GatewayError> {
-    let record = super::balance::record_for(region, ctx, account_id).await?;
+    let record = balance::record_for(region, ctx, account_id).await?;
     if !account_id.is_empty() && record.is_none() {
         return Err(GatewayError::with_status(
             404,
@@ -202,132 +187,718 @@ async fn run_daily_signin(
             ),
         ));
     }
-    // 与积分查询同一条取凭证链（账号记录 → 桌面端实时登录态 → 环境变量）。
     let credentials = credentials::snapshot_for(record.as_ref(), region)?;
     if credentials.token.trim().is_empty() {
-        return Err(GatewayError::with_status(
-            401,
-            "该账号没有可用凭证，无法签到",
-        ));
+        return Err(GatewayError::with_status(401, "该账号没有可用凭证，无法签到"));
     }
+    let ledger_account = ledger_account_of(account_id, record.as_ref(), &credentials);
 
-    let body = json!({ "task_id": DAILY_SIGNIN_TASK_ID });
-    let payload = userapi_post(&credentials, TASK_COMPLETE_PATH, &body, "签到").await?;
+    // 首轮失败若是登录态被拒，强制续期一次再重试（对齐上游 claim 的 auth 重试）。
+    match claim_attempt(ctx, region, &ledger_account, &credentials, false).await {
+        Err(error) if error.status_code == 401 && credentials.can_refresh() => {
+            let refreshed = super::refresh::refresh(&credentials, true).await?;
+            claim_attempt(ctx, region, &ledger_account, &refreshed, false).await
+        }
+        other => other,
+    }
+}
 
-    // 业务码判定：签到走的是通用任务接口，登录态失效同样以业务码表达
-    // （与积分查询同一组 AUTH_EXPIRED_CODES，见 balance.rs）。
-    if let Some(code) = payload.get("code").and_then(Value::as_i64) {
-        if super::balance::is_auth_expired_code(code) {
-            return Err(GatewayError::with_status(
-                401,
-                "登录态已过期，无法签到",
+/// 台账所用的账号键：优先显式 id，其次记录 id，最后凭证 id（保证非空且稳定）。
+fn ledger_account_of(account_id: &str, record: Option<&Value>, credentials: &AutoClawCredentials) -> String {
+    if !account_id.trim().is_empty() {
+        return account_id.trim().to_string();
+    }
+    if let Some(id) = record
+        .and_then(|record| record.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return id.to_string();
+    }
+    credentials.id.clone()
+}
+
+fn identity(account: &str, credentials: &AutoClawCredentials) -> String {
+    use sha2::{Digest, Sha256};
+    let secret = if credentials.user_id.is_empty() {
+        short_hash(&credentials.token)
+    } else {
+        credentials.user_id.clone()
+    };
+    let seed = format!("{}:{account}:{secret}", credentials.region.provider_id());
+    format!("{:x}", Sha256::digest(seed.as_bytes()))[..32].to_string()
+}
+
+fn short_hash(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(value.as_bytes()))[..32].to_string()
+}
+
+async fn claim_attempt(
+    ctx: &PluginCtx,
+    _region: Region,
+    account: &str,
+    credentials: &AutoClawCredentials,
+    manual: bool,
+) -> Result<Value, GatewayError> {
+    let day = beijing::today_key();
+    let id = identity(account, credentials);
+    let mut ledger = ctx.ledger_get(account, KIND).await.unwrap_or(Value::Null);
+    if !ledger.is_null() && !ledger.is_object() {
+        return Err(GatewayError::with_status(409, "AutoClaw 签到台账格式异常，未执行签到"));
+    }
+    if !ledger.is_object() || ledger["day"] != json!(day) || ledger["identity"] != json!(id) {
+        ledger = json!({ "day": day, "identity": id, "completed": false, "verified": false });
+    }
+    let now = logging::now_ms();
+
+    if !manual {
+        if ledger["inFlightUntil"].as_i64().unwrap_or(0) > now {
+            return Ok(build_output(
+                &MergedReport {
+                    outcome: "inactive",
+                    credit: None,
+                    streak: None,
+                    message: "上一轮签到结果尚未确认，稍后会核对状态".into(),
+                    retry_at: Some(ledger["inFlightUntil"].as_i64().unwrap_or(now + 60_000)),
+                    verified: false,
+                },
+                json!({ "pending": true }),
             ));
         }
-        if code != 0 {
-            let message = payload
-                .get("msg")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .unwrap_or("签到失败");
-            return Ok(json!({ "success": false, "msg": message, "code": code }));
+        if ledger["retryAt"].as_i64().unwrap_or(0) > now {
+            return Ok(build_output(
+                &MergedReport {
+                    outcome: "inactive",
+                    credit: None,
+                    streak: None,
+                    message: "本轮签到尚在冷却，稍后继续核对".into(),
+                    retry_at: ledger["retryAt"].as_i64(),
+                    verified: false,
+                },
+                json!({ "pending": true }),
+            ));
+        }
+        if ledger["completed"] == json!(true)
+            && ledger["verified"] == json!(true)
+            && !ledger["creditWatch"].is_object()
+        {
+            let mut merged = MergedReport {
+                outcome: "done",
+                credit: None,
+                streak: None,
+                message: "今天已签到".into(),
+                retry_at: None,
+                verified: true,
+            };
+            let reward = run_promotion(ctx, account, credentials, &mut ledger).await?;
+            attach_promotion(&mut merged, &reward);
+            return Ok(build_output(
+                &merged,
+                json!({
+                    "success": false,
+                    "alreadyCompleted": true,
+                    "cached": true,
+                    "promotionReward": reward
+                }),
+            ));
         }
     }
 
-    let data = payload.get("data").cloned().unwrap_or(Value::Null);
-    let already_completed = data
-        .get("already_completed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let reported_success = data.get("success").and_then(Value::as_bool).unwrap_or(false);
-    let reward_points = data.get("reward_points").and_then(Value::as_i64).unwrap_or(0);
+    let before_balance = balance::read_total_balance(credentials).await.ok().flatten();
+    let before_income = promotion::fetch_income_entries(credentials)
+        .await
+        .ok()
+        .map(|entries| snapshot_income(&entries, &day));
 
-    // 「本次领到了」的判据是 reward_points > 0 或显式 success。**已领过不算成功**：
-    // 上游对重复调用返回 success:false + already_completed:true，把它算成成功会让
-    // 「今天已签到」在界面上显示成「签到成功」，与实际入账不符。
-    let claimed = reward_points > 0 || (reported_success && !already_completed);
-    if claimed {
-        return Ok(json!({
-            "success": true,
-            "msg": if reward_points > 0 {
-                format!("签到成功，获得 {reward_points} 积分")
-            } else {
-                "签到成功".to_string()
-            },
-            "rewardPoints": reward_points,
-            "alreadyCompleted": false,
-        }));
-    }
+    let mut card = checkin_card::run(ctx, account, &KIND, credentials, &day, &mut ledger).await?;
 
-    // 未领到：区分「今天已领过」与「上游异常」，前者是正常的幂等结果
-    let msg = if already_completed {
-        "今天已签到".to_string()
+    let mut task = if matches!(card, CardPart::DayNotTurned { .. }) {
+        TaskPart::Inactive
     } else {
-        let task_hint = describe_task_state(&credentials).await;
-        match task_hint {
-            Some(hint) => format!("签到未领取（{hint}）"),
-            None => "签到未领取".to_string(),
-        }
+        run_daily_task(ctx, account, credentials, &mut ledger).await?
     };
-    Ok(json!({
-        "success": false,
-        "msg": msg,
-        "rewardPoints": reward_points,
-        "alreadyCompleted": already_completed,
-    }))
-}
 
-/// 签到未领取时，拉一次任务列表给出归因（**只读**，且失败不升级为错误）。
-///
-/// 返回 None 表示「列表里没有可用信息」——调用方据此退回通用文案，
-/// 不把一次辅助查询的失败拼接进用户看到的消息里。
-async fn describe_task_state(
-    credentials: &credentials::AutoClawCredentials,
-) -> Option<String> {
-    let payload = userapi_get(credentials, TASK_LIST_PATH, "任务列表查询").await.ok()?;
-    if payload.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
-        return None;
-    }
-    let tasks = payload.get("data").and_then(Value::as_array)?;
-    let task = tasks
-        .iter()
-        .find(|item| item.get("task_id").and_then(Value::as_str) == Some(DAILY_SIGNIN_TASK_ID))?;
-    let completed = task
-        .get("completed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if completed {
-        Some("任务列表显示今天已完成".to_string())
-    } else {
-        None
-    }
-}
+    let mut credit_note: Option<String> = None;
+    let mut observed_credit: Option<i64> = None;
+    let mut delayed_state: Option<MergedReport> = None;
 
-/// 把今日活动福利状态附加到签到结果上（`reward` 由调用方查明）。
-///
-/// ── 为什么查询失败只给 null、不升级为错误 ─────────────────────
-/// 活动福利是签到结果之外的**附加信息**（来源不同：签到打 task-complete，
-/// 福利读积分流水）。把它做成「查不到就签到失败」会让一次网络抖动否决一次
-/// 真实签到 —— 与 `balance.rs` 给「订阅失败不影响积分结果」的兜底同一取向。
-///
-/// 已到账时把收益拼进 `msg`（「…（活动福利 +20500 已到账）」，`points` 是当日
-/// 全部活动入账的**合计**，逐笔明细在 `promotionReward.entries` 里）：签到记录
-/// 台账与面板展示读的都是这一条 msg，用户在一个地方就能看清「今天到底拿到了
-/// 什么」。未到账**不改 msg** —— 活动有期限，结束后每天提示「未到账」只会变成
-/// 噪音；状态仍在 `promotionReward` 字段里，给需要的地方读。
-fn attach_today_reward(mut claim: Value, reward: Value) -> Value {
-    let granted = reward.get("granted").and_then(Value::as_bool).unwrap_or(false);
-    let points = reward.get("points").and_then(Value::as_i64).unwrap_or(0);
-    if let Some(object) = claim.as_object_mut() {
-        if granted && points > 0 {
-            let base = object.get("msg").and_then(Value::as_str).unwrap_or("").to_string();
-            if !base.is_empty() {
-                object.insert(
-                    "msg".to_string(),
-                    json!(format!("{base}（活动福利 +{points} 已到账）")),
-                );
+    if card.is_claimed() || task.is_claimed() {
+        let observation = observe_credit_arrival(
+            credentials,
+            &day,
+            before_balance,
+            before_income.as_ref(),
+        )
+        .await?;
+        let expected_points = [
+            card.is_claimed().then(|| card.credit()).flatten(),
+            task.is_claimed().then(|| task.credit()).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(0_i64, i64::saturating_add);
+        let card_verified = matches!(card, CardPart::Claimed { server_verified: true, .. });
+        let task_verified = matches!(task, TaskPart::Claimed { server_verified: true, .. });
+        let any_verified = card_verified || task_verified;
+        let all_claimed_verified =
+            (!card.is_claimed() || card_verified) && (!task.is_claimed() || task_verified);
+
+        match observation {
+            CreditObservation::Confirmed { observed_points: points } => {
+                ledger["creditWatch"] = Value::Null;
+                observed_credit = Some(points);
+                credit_note = Some(format!("已核对积分到账 +{points}"));
+            }
+            CreditObservation::NotObserved => {
+                if expected_points <= 0 {
+                    ledger["creditWatch"] = Value::Null;
+                    let reason = "签到接口返回完成，但余额与积分流水均未见新增积分，请稍后重试";
+                    if card.is_claimed() {
+                        card = CardPart::Failed { message: reason.into() };
+                    }
+                    if task.is_claimed() {
+                        task = TaskPart::Failed { message: reason.into() };
+                    }
+                } else if any_verified {
+                    ledger["creditWatch"] = json!({
+                        "day": day,
+                        "at": logging::now_ms(),
+                        "beforeBalance": before_balance,
+                        "beforeCounts": before_income.as_ref().map(|s| &s.counts),
+                        "expectedPoints": expected_points,
+                    });
+                    let reason =
+                        "已提交签到且官方状态显示已完成，但余额与积分流水暂未见新增积分，稍后自动复核";
+                    if card.is_claimed() {
+                        card = CardPart::Pending { message: reason.into() };
+                    }
+                    if task.is_claimed() {
+                        task = TaskPart::Pending { message: reason.into() };
+                    }
+                } else {
+                    let reason = "签到提交后未在官方状态、余额及积分流水中确认到账，请稍后重试";
+                    if card.is_claimed() {
+                        card = CardPart::Failed { message: reason.into() };
+                    }
+                    if task.is_claimed() {
+                        task = TaskPart::Failed { message: reason.into() };
+                    }
+                }
+            }
+            CreditObservation::Unavailable => {
+                if all_claimed_verified && expected_points > 0 {
+                    credit_note = Some("余额与流水复核暂不可用，请以官方余额为准".into());
+                } else {
+                    let reason = "签到结果待确认且暂无法核对余额与流水，稍后自动复核";
+                    if card.is_claimed() {
+                        card = CardPart::Pending { message: reason.into() };
+                    }
+                    if task.is_claimed() {
+                        task = TaskPart::Pending { message: reason.into() };
+                    }
+                }
             }
         }
-        object.insert("promotionReward".to_string(), reward);
+    } else if ledger["creditWatch"].is_object() && ledger["creditWatch"]["day"] == json!(day) {
+        let current_balance = balance::read_total_balance(credentials).await.ok().flatten();
+        let current_income = promotion::fetch_income_entries(credentials)
+            .await
+            .ok()
+            .map(|entries| snapshot_income(&entries, &day));
+        let gained = check_watch_gain(&ledger["creditWatch"], current_balance, current_income.as_ref());
+        if let Some(points) = gained.filter(|points| *points > 0) {
+            ledger["creditWatch"] = Value::Null;
+            if !matches!(card, CardPart::Failed { .. } | CardPart::Pending { .. })
+                && !matches!(task, TaskPart::Failed { .. } | TaskPart::Pending { .. })
+            {
+                delayed_state = Some(MergedReport {
+                    outcome: "claimed",
+                    credit: Some(points),
+                    streak: card.streak().or_else(|| task.streak()),
+                    message: format!("复核确认今日签到积分已到账 +{points}"),
+                    retry_at: None,
+                    verified: true,
+                });
+            }
+        } else if !matches!(
+            card,
+            CardPart::Failed { .. } | CardPart::Pending { .. } | CardPart::DayNotTurned { .. }
+        ) && !matches!(task, TaskPart::Failed { .. } | TaskPart::Pending { .. })
+        {
+            let watch_at = ledger["creditWatch"]["at"].as_i64().unwrap_or(0);
+            if logging::now_ms().saturating_sub(watch_at) < WATCH_TIMEOUT_MS {
+                delayed_state = Some(MergedReport {
+                    outcome: "inactive",
+                    credit: None,
+                    streak: card.streak().or_else(|| task.streak()),
+                    message: "官方状态显示已签，但余额与积分流水仍未见新增积分，稍后继续复核".into(),
+                    retry_at: Some(logging::now_ms() + RETRY_DELAY_MS),
+                    verified: false,
+                });
+            } else {
+                ledger["creditWatch"] = Value::Null;
+                delayed_state = Some(MergedReport {
+                    outcome: "failed",
+                    credit: None,
+                    streak: card.streak().or_else(|| task.streak()),
+                    message: "官方状态显示已签，但多次复核余额与积分流水均未见新增积分，请前往官方客户端核实".into(),
+                    retry_at: None,
+                    verified: false,
+                });
+            }
+        }
     }
-    claim
+
+    let mut merged = match delayed_state {
+        Some(state) => state,
+        None => merge_parts(&card, &task, observed_credit, credit_note.as_deref(), logging::now_ms()),
+    };
+
+    ledger["completed"] = json!(matches!(merged.outcome, "claimed" | "done"));
+    ledger["verified"] = json!(merged.verified);
+    if matches!(merged.outcome, "claimed" | "done") || merged.retry_at.is_none() {
+        ledger["inFlightUntil"] = json!(0);
+    }
+    ledger["retryAt"] = match merged.retry_at {
+        Some(at) => json!(at),
+        None => Value::Null,
+    };
+    ledger["updatedAt"] = json!(logging::now_ms());
+    let _ = ctx.ledger_put(account, KIND, &ledger).await;
+
+    let reward = if matches!(card, CardPart::DayNotTurned { .. }) {
+        Value::Null
+    } else {
+        run_promotion(ctx, account, credentials, &mut ledger).await?
+    };
+    attach_promotion(&mut merged, &reward);
+
+    Ok(build_output(
+        &merged,
+        json!({
+            "success": merged.outcome == "claimed",
+            "alreadyCompleted": merged.outcome == "done",
+            "rewardPoints": merged.credit,
+            "observedPoints": observed_credit,
+            "card": card.to_detail(),
+            "task": task.to_detail(),
+            "promotionReward": reward,
+        }),
+    ))
+}
+
+/// 旧版 `daily_signin` 任务：先查任务列表判断是否已完成，未完成则提交并按需复核。
+async fn run_daily_task(
+    ctx: &PluginCtx,
+    account: &str,
+    credentials: &AutoClawCredentials,
+    ledger: &mut Value,
+) -> Result<TaskPart, GatewayError> {
+    let task_entry = match find_daily_task(credentials).await {
+        Ok(entry) => entry,
+        Err(error) if is_fatal_error(&error) => return Err(error),
+        Err(error) => {
+            return Ok(TaskPart::Failed {
+                message: format!("每日签到任务列表查询失败（{}）", error.message),
+            })
+        }
+    };
+    let Some(task) = task_entry else {
+        return Ok(TaskPart::Inactive);
+    };
+    let task_points = checkin_card::positive_points(&task["reward_points"]);
+    if is_task_completed(&task) {
+        ledger["inFlightUntil"] = json!(0);
+        return Ok(TaskPart::Done {
+            credit: task_points,
+            streak: None,
+        });
+    }
+
+    ledger["inFlightUntil"] = json!(logging::now_ms() + INFLIGHT_MS);
+    let _ = ctx.ledger_put(account, KIND, ledger).await;
+
+    let body = json!({ "task_id": DAILY_SIGNIN_TASK_ID, "source_id": "autoclaw" });
+    let posted = match userapi_post(credentials, TASK_COMPLETE_PATH, &body, "签到").await {
+        Ok(payload) => {
+            if let Some(code) = payload.get("code").and_then(Value::as_i64) {
+                if balance::is_auth_expired_code(code) {
+                    return Err(GatewayError::with_status(401, "登录态已过期，无法签到").with_optional_code(Some(code)));
+                }
+            }
+            Ok(payload)
+        }
+        Err(error) if is_fatal_error(&error) => return Err(error),
+        Err(error) => Err(error),
+    };
+    let payload = match posted {
+        Ok(payload) => payload,
+        Err(error) => {
+            if let Ok(Some(after)) = find_daily_task(credentials).await {
+                if is_task_completed(&after) {
+                    ledger["inFlightUntil"] = json!(0);
+                    return Ok(TaskPart::Claimed {
+                        credit: checkin_card::positive_points(&after["reward_points"]).or(task_points),
+                        streak: None,
+                        server_verified: true,
+                    });
+                }
+            }
+            ledger["inFlightUntil"] = json!(0);
+            return Ok(TaskPart::Failed {
+                message: format!("每日签到请求失败（{}）", error.message),
+            });
+        }
+    };
+
+    let data = &payload["data"];
+    if !data.is_object() {
+        ledger["inFlightUntil"] = json!(0);
+        return Ok(TaskPart::Failed {
+            message: "每日签到未返回有效任务结果".into(),
+        });
+    }
+    let points = checkin_card::positive_points(&data["reward_points"]).or(task_points);
+    let already = data["already_completed"] == json!(true);
+    let streak = data["continuous_days"]
+        .as_i64()
+        .and_then(|days| (days > 0).then(|| u32::try_from(days).ok()).flatten());
+
+    let mut verified = match find_daily_task(credentials).await {
+        Ok(Some(after)) => Some(is_task_completed(&after)),
+        Ok(None) => None,
+        Err(error) if is_fatal_error(&error) => return Err(error),
+        Err(_) => None,
+    };
+    if verified == Some(false) {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        verified = match find_daily_task(credentials).await {
+            Ok(Some(after)) => Some(is_task_completed(&after)),
+            Ok(None) => None,
+            Err(error) if is_fatal_error(&error) => return Err(error),
+            Err(_) => None,
+        };
+    }
+    ledger["inFlightUntil"] = json!(0);
+
+    match verified {
+        Some(true) => {
+            if already {
+                Ok(TaskPart::Done { credit: points, streak })
+            } else {
+                Ok(TaskPart::Claimed {
+                    credit: points,
+                    streak,
+                    server_verified: true,
+                })
+            }
+        }
+        Some(false) => Ok(TaskPart::Failed {
+            message: "每日签到提交后复核任务状态仍未完成，请稍后重试".into(),
+        }),
+        None => {
+            if already {
+                Ok(TaskPart::Done { credit: points, streak })
+            } else if points.is_some() || data["success"] == json!(true) {
+                Ok(TaskPart::Claimed {
+                    credit: points,
+                    streak,
+                    server_verified: false,
+                })
+            } else {
+                Ok(TaskPart::Pending {
+                    message: "每日签到结果尚未确认，稍后只读核对任务状态".into(),
+                })
+            }
+        }
+    }
+}
+
+/// 拉任务列表找 `daily_signin` 条目；列表结构异常视为错误，条目缺失视为「无此任务」。
+async fn find_daily_task(credentials: &AutoClawCredentials) -> Result<Option<Value>, GatewayError> {
+    let payload = userapi_get(credentials, TASK_LIST_PATH, "任务列表查询").await?;
+    if let Some(code) = payload.get("code").and_then(Value::as_i64) {
+        if balance::is_auth_expired_code(code) {
+            return Err(GatewayError::with_status(401, "登录态已过期，无法查询任务列表").with_optional_code(Some(code)));
+        }
+        if code != 0 {
+            return Err(GatewayError::with_status(502, "AutoClaw 任务列表查询未完成"));
+        }
+    }
+    let Some(tasks) = payload["data"].as_array() else {
+        return Err(GatewayError::with_status(502, "AutoClaw 任务列表缺少有效数组"));
+    };
+    Ok(tasks
+        .iter()
+        .find(|task| task["task_id"] == json!(DAILY_SIGNIN_TASK_ID))
+        .cloned())
+}
+
+fn is_task_completed(task: &Value) -> bool {
+    task["completed"] == json!(true)
+        || matches!(
+            task.get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "completed" | "claimed" | "done"
+        )
+}
+
+fn merge_parts(
+    card: &CardPart,
+    task: &TaskPart,
+    observed_credit: Option<i64>,
+    credit_note: Option<&str>,
+    now: i64,
+) -> MergedReport {
+    if let CardPart::DayNotTurned { biz_date } = card {
+        return MergedReport {
+            outcome: "inactive",
+            credit: None,
+            streak: None,
+            message: format!("官方签到尚未跨日（服务端日期 {biz_date}），稍后自动重试"),
+            retry_at: Some(now + RETRY_DELAY_MS),
+            verified: false,
+        };
+    }
+
+    let rank = |outcome: &str| match outcome {
+        "failed" => 0,
+        "pending" => 1,
+        "claimed" => 2,
+        "done" => 3,
+        "ineligible" => 4,
+        _ => 5,
+    };
+    let card_state = match card {
+        CardPart::Failed { .. } => "failed",
+        CardPart::Pending { .. } => "pending",
+        CardPart::Claimed { .. } => "claimed",
+        CardPart::Done { .. } => "done",
+        CardPart::Ineligible { .. } => "ineligible",
+        CardPart::Inactive | CardPart::DayNotTurned { .. } => "inactive",
+    };
+    let task_state = match task {
+        TaskPart::Failed { .. } => "failed",
+        TaskPart::Pending { .. } => "pending",
+        TaskPart::Claimed { .. } => "claimed",
+        TaskPart::Done { .. } => "done",
+        TaskPart::Inactive => "inactive",
+    };
+    // 取「更差」的那条（rank 越小越差），让未完成/失败如实反映。
+    let best = if rank(card_state) <= rank(task_state) {
+        card_state
+    } else {
+        task_state
+    };
+    let (outcome, retry_at) = match best {
+        "failed" => ("failed", Some(now + RETRY_DELAY_MS)),
+        "pending" => ("inactive", Some(now + RETRY_DELAY_MS)),
+        "claimed" => ("claimed", None),
+        "done" => ("done", None),
+        "ineligible" => ("ineligible", None),
+        _ => ("inactive", None),
+    };
+
+    let reported_claimed = [
+        card.is_claimed().then(|| card.credit()).flatten(),
+        task.is_claimed().then(|| task.credit()).flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(0_i64, i64::saturating_add);
+    let credit = if outcome == "claimed" {
+        if reported_claimed > 0 {
+            Some(reported_claimed)
+        } else {
+            observed_credit.filter(|points| *points > 0)
+        }
+    } else {
+        None
+    };
+    let streak = card.streak().or_else(|| task.streak());
+
+    let mut segments = Vec::new();
+    if let Some(text) = card.summary() {
+        segments.push(text);
+    }
+    if let Some(text) = task.summary() {
+        if !segments.contains(&text) {
+            segments.push(text);
+        }
+    }
+    let mut message = if segments.is_empty() {
+        match outcome {
+            "claimed" => "签到成功".into(),
+            "done" => "今天已签到".into(),
+            "ineligible" => "该账号暂不符合签到条件".into(),
+            "inactive" => "当前没有可参与的签到活动".into(),
+            _ => "签到未完成，请稍后重试".into(),
+        }
+    } else if outcome == "done" {
+        format!("今天已签到（{}）", segments.join(" · "))
+    } else {
+        segments.join(" · ")
+    };
+    if let Some(note) = credit_note.filter(|note| !note.is_empty()) {
+        message = format!("{message}（{note}）");
+    }
+
+    let verified = match outcome {
+        "claimed" => observed_credit.is_some() || credit_note.is_some(),
+        "done" => card.is_done() || matches!(task, TaskPart::Done { .. }),
+        _ => false,
+    };
+
+    MergedReport {
+        outcome,
+        credit,
+        streak,
+        message,
+        retry_at,
+        verified,
+    }
+}
+
+/// 活动福利复核：读一次流水，今天未到账则触发一次登录活跃（受 retryAt 节流）。
+async fn run_promotion(
+    ctx: &PluginCtx,
+    account: &str,
+    credentials: &AutoClawCredentials,
+    ledger: &mut Value,
+) -> Result<Value, GatewayError> {
+    let mut reward = match promotion::inspect_credentials(credentials).await {
+        Ok(value) => value,
+        Err(error) if error.code.as_deref() == Some("forbidden") => return Err(error),
+        Err(_) => Value::Null,
+    };
+    if reward["granted"] == json!(false)
+        && logging::now_ms().saturating_sub(ledger["promotionAttemptAt"].as_i64().unwrap_or(0))
+            >= RETRY_DELAY_MS
+    {
+        ledger["promotionAttemptAt"] = json!(logging::now_ms());
+        let _ = ctx.ledger_put(account, KIND, ledger).await;
+        match promotion::activate_credentials(credentials).await {
+            Ok(()) => {
+                tokio::time::sleep(Duration::from_millis(PROMOTION_SETTLE_MS)).await;
+                match promotion::inspect_credentials(credentials).await {
+                    Ok(value) => reward = value,
+                    Err(error) if error.code.as_deref() == Some("forbidden") => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            Err(error) if error.code.as_deref() == Some("forbidden") => return Err(error),
+            Err(error) => {
+                reward = json!({ "granted": false, "error": error.message });
+            }
+        }
+    }
+    Ok(reward)
+}
+
+fn attach_promotion(report: &mut MergedReport, reward: &Value) {
+    if reward["granted"] == json!(true) {
+        if let Some(points) = checkin_card::positive_points(&reward["points"]) {
+            if !report.message.is_empty() {
+                report.message = format!("{}（活动福利 +{points} 已到账）", report.message);
+            }
+        }
+    }
+}
+
+fn build_output(merged: &MergedReport, details: Value) -> Value {
+    let credit = merged
+        .credit
+        .filter(|points| *points > 0)
+        .map(|points| format!("{points} 积分"));
+    json!({
+        // 与旧口径对齐的字段（checkin_report_of / 界面 / 台账都读它）
+        "success": merged.outcome == "claimed",
+        "msg": merged.message,
+        "rewardPoints": merged.credit,
+        "alreadyCompleted": merged.outcome == "done",
+        "streak": merged.streak,
+        // 新口径字段
+        "outcome": merged.outcome,
+        "message": merged.message,
+        "credit": credit,
+        "retryAt": merged.retry_at,
+        "details": details,
+    })
+}
+
+/// 致命错误：登录态失效 / 账号封禁，向上抛不吞。
+fn is_fatal_error(error: &GatewayError) -> bool {
+    error.code.as_deref() == Some("forbidden")
+        || error.status_code == 401
+        || error.status_code == 403
+        || error.upstream_code.is_some_and(balance::is_auth_expired_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_card_and_task_credits_and_failures_honestly() {
+        let both = merge_parts(
+            &CardPart::Claimed {
+                credit: Some(300),
+                streak: Some(2),
+                server_verified: true,
+            },
+            &TaskPart::Claimed {
+                credit: Some(400),
+                streak: Some(1),
+                server_verified: true,
+            },
+            Some(700),
+            Some("已核对积分到账 +700"),
+            1000,
+        );
+        assert_eq!(both.outcome, "claimed");
+        assert_eq!(both.credit, Some(700));
+        assert_eq!(both.streak, Some(2));
+        assert!(both.message.contains("连续签到 +300"));
+        assert!(both.message.contains("每日签到 +400"));
+        assert!(both.message.contains("已核对积分到账 +700"));
+
+        let partial = merge_parts(
+            &CardPart::Claimed {
+                credit: Some(300),
+                streak: Some(1),
+                server_verified: true,
+            },
+            &TaskPart::Failed {
+                message: "每日签到提交后复核任务状态仍未完成，请稍后重试".into(),
+            },
+            Some(300),
+            None,
+            1000,
+        );
+        assert_eq!(partial.outcome, "failed");
+        assert!(partial.retry_at.is_some());
+        assert!(partial.message.contains("连续签到 +300"));
+        assert!(partial.message.contains("复核任务状态仍未完成"));
+    }
+
+    #[test]
+    fn day_not_turned_schedules_retry_instead_of_marking_done() {
+        let midnight = merge_parts(
+            &CardPart::DayNotTurned {
+                biz_date: "2026-11-30".into(),
+            },
+            &TaskPart::Inactive,
+            None,
+            None,
+            10_000,
+        );
+        assert_eq!(midnight.outcome, "inactive");
+        assert_eq!(midnight.retry_at, Some(10_000 + RETRY_DELAY_MS));
+        assert!(!midnight.verified);
+    }
 }

@@ -55,8 +55,8 @@ use super::credentials::{
 /// 与 AutoClaw 桌面端客户端内嵌值一致：`X-Auth-Sign = MD5(appId&ts&appKey)`。
 /// 这是**客户端指纹**而不是我们的密钥，所以硬编码在这里是正确的做法
 /// （换成可配置只会让签名对不上）。
-const AUTH_APP_ID: &str = "100003";
-const AUTH_APP_KEY: &str = "38d2391985e2369a5fb8227d8e6cd5e5";
+pub(super) const AUTH_APP_ID: &str = "100003";
+pub(super) const AUTH_APP_KEY: &str = "38d2391985e2369a5fb8227d8e6cd5e5";
 
 /// 对外申报的客户端版本（源实现 `authHeaders` 里的 `X-Version: app.getVersion()`）。
 ///
