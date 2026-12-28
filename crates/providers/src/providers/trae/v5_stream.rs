@@ -781,22 +781,37 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
                 return Err(self.fail_and_close(e).await);
             }
 
-            let mut parsed: Vec<(String, String, Value)> = round
+            // 正文里恢复出的工具调用：没有对应的上游 tool_use，无法用 tool_results
+            // 续轮（上游会以「tool source assistant must be the final message」拒绝），
+            // 因此直接作为本轮最终工具调用收口给客户端，客户端执行后带 tool 结果再来
+            if !round.native_text_calls.is_empty() {
+                let mut out_calls = Vec::new();
+                for (name, args_json) in &round.native_text_calls {
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    let args = serde_json::from_str::<Value>(args_json).unwrap_or_else(|_| json!({}));
+                    if let Some((final_name, final_args)) = self.emit_params(name, args) {
+                        let id = format!("call_{}", v5_proto::random_hex(8).unwrap_or_default());
+                        out_calls.push((id, final_name, final_args));
+                    }
+                }
+                if !out_calls.is_empty() {
+                    let final_usage = self.usage_agg.to_usage_value();
+                    if let Some(usage) = final_usage.as_ref() {
+                        self.telemetry.report_usage(usage);
+                    }
+                    return self.finish_stream(out_calls, final_usage, round.finish).await;
+                }
+            }
+
+            let parsed: Vec<(String, String, Value)> = round
                 .tool_order
                 .iter()
                 .filter_map(|key| round.tool_slots.get(key))
                 .filter(|slot| !slot.name.is_empty())
                 .map(|slot| (slot.id.clone(), slot.name.clone(), merge_v5_args(&slot.pieces)))
                 .collect();
-            // 正文里恢复出的调用一并纳入本轮（与结构化调用同口径处理）
-            for (name, args_json) in &round.native_text_calls {
-                if name.trim().is_empty() {
-                    continue;
-                }
-                let args = serde_json::from_str::<Value>(args_json).unwrap_or_else(|_| json!({}));
-                let id = format!("call_{}", v5_proto::random_hex(8).unwrap_or_default());
-                parsed.push((id, name.clone(), args));
-            }
 
             let is_real = |name: &str| {
                 name == "DeferExecuteTool"
@@ -879,44 +894,13 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
 
             let mut out_calls = Vec::new();
             for (cid, name, args) in real {
-                let (unwrapped_name, unwrapped_args) = if name == "DeferExecuteTool" {
-                    let map = args.as_object();
-                    let tn = map
-                        .and_then(|m| {
-                            m.get("toolName").or_else(|| m.get("tool_name")).or_else(|| m.get("name")).and_then(Value::as_str)
-                        })
-                        .unwrap_or("")
-                        .trim();
-                    let raw_params = map.and_then(|m| {
-                        m.get("params").or_else(|| m.get("arguments")).or_else(|| m.get("input")).or_else(|| m.get("args"))
-                    });
-                    let params = match raw_params {
-                        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-                            .ok()
-                            .filter(Value::is_object)
-                            .unwrap_or_else(|| json!({ "input": s })),
-                        Some(Value::Object(obj)) => Value::Object(obj.clone()),
-                        _ => json!({}),
-                    };
-                    let resolved = resolve_declared(&self.offered, tn, false)
-                        .map(|t| t.name.clone())
-                        .unwrap_or_else(|| tn.to_string());
-                    (resolved, params)
-                } else {
-                    let resolved = resolve_declared(&self.offered, name, false)
-                        .map(|t| t.name.clone())
-                        .unwrap_or_else(|| name.clone());
-                    let params = if args.is_object() { args.clone() } else { json!({}) };
-                    (resolved, params)
-                };
-                let (final_name, final_args) = declared_call(unwrapped_name, unwrapped_args, &self.declared, &self.offered);
-                if !final_name.is_empty() && final_name != "DeferExecuteTool" {
+                if let Some((final_name, final_args_str)) = self.emit_params(name, args.clone()) {
                     let call_id = if cid.is_empty() {
                         format!("call_{}", v5_proto::random_hex(8).unwrap_or_default())
                     } else {
                         cid.clone()
                     };
-                    out_calls.push((call_id, final_name, final_args.to_string()));
+                    out_calls.push((call_id, final_name, final_args_str));
                 }
             }
 
@@ -925,38 +909,89 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
                 return Err(self.fail_and_close(e).await);
             }
 
-            if !out_calls.is_empty() {
-                let calls_json: Vec<Value> = out_calls
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, (id, name, args))| {
-                        json!({
-                            "index": idx,
-                            "id": id,
-                            "type": "function",
-                            "function": { "name": name, "arguments": args },
-                        })
-                    })
-                    .collect();
-                self.emit_frame(json!({ "tool_calls": calls_json }), None, None).await?;
-            }
-
             let final_usage = self.usage_agg.to_usage_value();
             if let Some(usage) = final_usage.as_ref() {
                 self.telemetry.report_usage(usage);
             }
-            let final_reason = if !out_calls.is_empty() && round.finish != "length" {
-                "tool_calls"
-            } else {
-                round.finish
-            };
-            self.emit_frame(json!({}), Some(final_reason), final_usage).await?;
-            self.sink_send("data: [DONE]\n\n").await?;
-            return Ok(());
+            return self.finish_stream(out_calls, final_usage, round.finish).await;
         }
 
         let e = err(502, "Trae v5 工具发现轮次超出上限");
         Err(self.fail_and_close(e).await)
+    }
+
+    /// 解包并规范化一个工具调用（DeferExecuteTool 解出真实工具与参数）。
+    ///
+    /// 返回 (最终工具名, 参数 JSON 字符串)，参数为空串或名称为 DeferExecuteTool
+    /// 本身时返回 None（不产生调用）。
+    fn emit_params(&self, name: &str, args: Value) -> Option<(String, String)> {
+        let (unwrapped_name, unwrapped_args) = if name == "DeferExecuteTool" {
+            let map = args.as_object();
+            let tn = map
+                .and_then(|m| {
+                    m.get("toolName").or_else(|| m.get("tool_name")).or_else(|| m.get("name")).and_then(Value::as_str)
+                })
+                .unwrap_or("")
+                .trim();
+            let raw_params = map.and_then(|m| {
+                m.get("params").or_else(|| m.get("arguments")).or_else(|| m.get("input")).or_else(|| m.get("args"))
+            });
+            let params = match raw_params {
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({ "input": s })),
+                Some(Value::Object(obj)) => Value::Object(obj.clone()),
+                _ => json!({}),
+            };
+            let resolved = resolve_declared(&self.offered, tn, false)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| tn.to_string());
+            (resolved, params)
+        } else {
+            let resolved = resolve_declared(&self.offered, name, false)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| name.to_string());
+            let params = if args.is_object() { args.clone() } else { json!({}) };
+            (resolved, params)
+        };
+        let (final_name, final_args) = declared_call(unwrapped_name, unwrapped_args, &self.declared, &self.offered);
+        (!final_name.is_empty() && final_name != "DeferExecuteTool")
+            .then(|| (final_name, final_args.to_string()))
+    }
+
+    /// 以本轮最终工具调用收尾：发出 tool_calls 帧、收尾帧与 [DONE]。
+    ///
+    /// 有工具调用且非 length 截断时 finish_reason 记为 tool_calls，否则沿用
+    /// 本轮 finish_reason。
+    async fn finish_stream(
+        &mut self,
+        out_calls: Vec<(String, String, String)>,
+        usage: Option<Value>,
+        base_finish: &str,
+    ) -> Result<(), GatewayError> {
+        if !out_calls.is_empty() {
+            let calls_json: Vec<Value> = out_calls
+                .iter()
+                .enumerate()
+                .map(|(idx, (id, name, args))| {
+                    json!({
+                        "index": idx,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args },
+                    })
+                })
+                .collect();
+            self.emit_frame(json!({ "tool_calls": calls_json }), None, None).await?;
+        }
+        let final_reason = if !out_calls.is_empty() && base_finish != "length" {
+            "tool_calls"
+        } else {
+            base_finish
+        };
+        self.emit_frame(json!({}), Some(final_reason), usage).await?;
+        self.sink_send("data: [DONE]\n\n").await
     }
 
     async fn continue_with_user_text(&mut self, opener: &mut V5Opener, text: &str) -> Result<Option<V5Reader>, GatewayError> {
