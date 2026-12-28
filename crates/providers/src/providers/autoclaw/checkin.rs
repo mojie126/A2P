@@ -499,6 +499,7 @@ async fn run_daily_task(
     let task_entry = match find_daily_task(credentials).await {
         Ok(entry) => entry,
         Err(error) if is_fatal_error(&error) => return Err(error),
+        Err(error) if is_endpoint_retired(&error) => return Ok(TaskPart::Inactive),
         Err(error) => {
             return Ok(TaskPart::Failed {
                 message: format!("每日签到任务列表查询失败（{}）", error.message),
@@ -535,6 +536,10 @@ async fn run_daily_task(
     };
     let payload = match posted {
         Ok(payload) => payload,
+        Err(error) if is_endpoint_retired(&error) => {
+            ledger["inFlightUntil"] = json!(0);
+            return Ok(TaskPart::Inactive);
+        }
         Err(error) => {
             if let Ok(Some(after)) = find_daily_task(credentials).await {
                 if is_task_completed(&after) {
@@ -839,6 +844,11 @@ fn is_fatal_error(error: &GatewayError) -> bool {
         || error.upstream_code.is_some_and(balance::is_auth_expired_code)
 }
 
+/// 旧任务接口已下线：404/410 降级为「无此任务」，不再拖垮每日签到。
+fn is_endpoint_retired(error: &GatewayError) -> bool {
+    matches!(error.status_code, 404 | 410)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +910,32 @@ mod tests {
         assert_eq!(midnight.outcome, "inactive");
         assert_eq!(midnight.retry_at, Some(10_000 + RETRY_DELAY_MS));
         assert!(!midnight.verified);
+    }
+
+    #[test]
+    fn retired_legacy_task_endpoint_degrades_to_inactive_without_failing_card() {
+        assert!(is_endpoint_retired(&GatewayError::with_status(404, "404 page not found")));
+        assert!(is_endpoint_retired(&GatewayError::with_status(410, "gone")));
+        assert!(!is_endpoint_retired(&GatewayError::with_status(401, "unauthorized")));
+        assert!(!is_endpoint_retired(&GatewayError::with_status(500, "server error")));
+
+        let claimed = merge_parts(
+            &CardPart::Claimed {
+                credit: Some(600),
+                streak: Some(1),
+                server_verified: true,
+            },
+            &TaskPart::Inactive,
+            Some(600),
+            Some("已核对积分到账 +600"),
+            10_000,
+        );
+        assert_eq!(claimed.outcome, "claimed");
+        assert_eq!(claimed.credit, Some(600));
+        assert_eq!(claimed.streak, Some(1));
+        assert_eq!(claimed.retry_at, None);
+        assert!(claimed.verified);
+        assert!(claimed.message.contains("连续签到 +600"));
+        assert!(claimed.message.contains("已核对积分到账 +600"));
     }
 }

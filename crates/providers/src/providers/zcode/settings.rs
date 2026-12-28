@@ -67,12 +67,12 @@ pub fn schema() -> Schema {
     schema.storage_provider = Some(claim::APP_VERSION_SETTING_OWNER.into());
     schema.runtime_overrides = true;
     schema.description = translated([
-        "签到开关、WARP 出口与活动查询使用；客户端版本号同时用于编码套餐与套餐池请求，低于 4.0.0 时按 4.0.0 发送。国内版与国际版共用这三项；环境变量 ZCODE_APP_VERSION 优先于手动设置。",
-        "Used for check-in, WARP egress and offer discovery; the client version is used by both coding-plan and Start Plan requests, and values below 4.0.0 are sent as 4.0.0. All three settings are shared by China and Global editions; ZCODE_APP_VERSION overrides manual settings.",
-        "チェックイン、WARP 出口、特典の検索に使います。クライアントのバージョンはコーディングプランと Start Plan の両方のリクエストに使われ、4.0.0 未満は 4.0.0 として送信されます。中国版と国際版でこれら三項目を共有し、環境変数 ZCODE_APP_VERSION が手動設定より優先されます。",
-        "출석, WARP 출구, 혜택 조회에 사용되며 클라이언트 버전은 코딩 플랜과 Start Plan 요청 모두에 사용되고 4.0.0 미만은 4.0.0으로 전송됩니다. 중국판과 국제판이 세 항목을 공유하며 환경 변수 ZCODE_APP_VERSION이 수동 설정보다 우선합니다.",
-        "Usados para check-in, saída WARP e descoberta de ofertas; a versão do cliente é usada nas requisições do plano de codificação e do Start Plan, e valores abaixo de 4.0.0 são enviados como 4.0.0. As três configurações são compartilhadas pelas edições China e Global; ZCODE_APP_VERSION tem prioridade sobre as configurações manuais.",
-        "簽到開關、WARP 出口與活動查詢使用；用戶端版本號同時用於編碼方案與方案池請求，低於 4.0.0 時按 4.0.0 傳送。國內版與國際版共用這三項；環境變數 ZCODE_APP_VERSION 優先於手動設定。",
+        "签到开关、WARP 出口与活动查询使用；客户端版本号同时用于编码套餐与套餐池请求，低于 4.2.0 时按 4.2.0 发送。国内版与国际版共用这三项；环境变量 ZCODE_APP_VERSION 优先于手动设置。",
+        "Used for check-in, WARP egress and offer discovery; the client version is used by both coding-plan and Start Plan requests, and values below 4.2.0 are sent as 4.2.0. All three settings are shared by China and Global editions; ZCODE_APP_VERSION overrides manual settings.",
+        "チェックイン、WARP 出口、特典の検索に使います。クライアントのバージョンはコーディングプランと Start Plan の両方のリクエストに使われ、4.2.0 未満は 4.2.0 として送信されます。中国版と国際版でこれら三項目を共有し、環境変数 ZCODE_APP_VERSION が手動設定より優先されます。",
+        "출석, WARP 출구, 혜택 조회에 사용되며 클라이언트 버전은 코딩 플랜과 Start Plan 요청 모두에 사용되고 4.2.0 미만은 4.2.0으로 전송됩니다. 중국판과 국제판이 세 항목을 공유하며 환경 변수 ZCODE_APP_VERSION이 수동 설정보다 우선합니다.",
+        "Usados para check-in, saída WARP e descoberta de ofertas; a versão do cliente é usada nas requisições do plano de codificação e do Start Plan, e valores abaixo de 4.2.0 são enviados como 4.2.0. As três configurações são compartilhadas pelas edições China e Global; ZCODE_APP_VERSION tem prioridade sobre as configurações manuais.",
+        "簽到開關、WARP 出口與活動查詢使用；用戶端版本號同時用於編碼方案與方案池請求，低於 4.2.0 時按 4.2.0 傳送。國內版與國際版共用這三項；環境變數 ZCODE_APP_VERSION 優先於手動設定。",
     ]);
     schema
 }

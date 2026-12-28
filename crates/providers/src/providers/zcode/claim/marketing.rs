@@ -13,7 +13,7 @@ use crate::http::send_raw;
 
 use super::plans::{identifier, integer, merge, merge_plan, parse_plan, ClaimablePlan};
 use super::super::region::Region;
-use super::{app_version, error_message, REQUEST_TIMEOUT_MS};
+use super::{app_version, error_message, platform, REQUEST_TIMEOUT_MS};
 
 const QUERY_PATH: &str = "/api/v1/marketing/touch";
 const REPORT_PATH: &str = "/api/v1/marketing/touch/action";
@@ -25,6 +25,7 @@ fn headers(jwt: &str, device_mid: Option<&str>, version: &str) -> Vec<(String, S
     let mut headers = vec![
         ("X-Client-Language".to_string(), "zh-CN".to_string()),
         ("X-ZCode-App-Version".to_string(), version.to_string()),
+        ("X-Platform".to_string(), platform().to_string()),
     ];
     if !jwt.trim().is_empty() {
         headers.push(("Authorization".to_string(), format!("Bearer {}", jwt.trim())));
@@ -61,61 +62,77 @@ pub(super) async fn query(
             format!("营销套餐查询失败：{}", error_message(&payload, response.status)),
         ).with_optional_code(code));
     }
-    let deliveries = payload.pointer("/data/deliveries").and_then(Value::as_array)
+    let data = payload.get("data");
+    if data.is_none() || data.is_some_and(Value::is_null) {
+        return Ok(Vec::new());
+    }
+    if !data.is_some_and(Value::is_object) {
+        return Err(GatewayError::with_status(502, "营销套餐查询：上游响应 data 格式无效"));
+    }
+    let raw_deliveries = payload.pointer("/data/deliveries");
+    if raw_deliveries.is_none() || raw_deliveries.is_some_and(Value::is_null) {
+        return Ok(Vec::new());
+    }
+    let deliveries = raw_deliveries.and_then(Value::as_array)
         .ok_or_else(|| GatewayError::with_status(502, "营销套餐查询：上游未返回有效的活动列表"))?;
     if deliveries.len() > MAX_DELIVERIES {
         return Err(GatewayError::with_status(502, "营销套餐查询：活动列表超过上限"));
     }
     let mut plans = Vec::new();
     for delivery in deliveries {
-        let Some(campaign) = delivery.get("campaign_id").and_then(identifier) else { continue; };
+        let campaign = delivery.get("campaign_id").and_then(identifier).map(str::to_string);
         let mut metadata = BTreeMap::<String, ClaimablePlan>::new();
+        let mut actions: Vec<String> = Vec::new();
         let mut budget = MAX_NODES;
-        collect_metadata(delivery, 0, &mut budget, &mut metadata);
+        collect(delivery, 0, &mut budget, &mut metadata, &mut actions);
         let priority = delivery.get("priority").and_then(integer).unwrap_or(0);
         let mut found = Vec::new();
-        for path in ["/banner/buttons", "/banner/success_popup/buttons", "/popup/buttons"] {
-            let Some(buttons) = delivery.pointer(path).and_then(Value::as_array) else { continue; };
-            for button in buttons {
-                let Some(action) = button.get("action") else { continue; };
-                if action.get("type").and_then(Value::as_str) != Some("claim_zcode_plan") { continue; }
-                let Some(plan_id) = action.pointer("/args/plan_id").and_then(identifier) else { continue; };
-                let mut plan = metadata.get(plan_id).cloned().unwrap_or_else(|| ClaimablePlan {
-                    plan_id: plan_id.to_string(),
-                    name: plan_id.to_string(),
-                    description: String::new(),
-                    priority,
-                    starts_at: None,
-                    ends_at: None,
-                    entitlements: Vec::new(),
-                    marketing_campaign_ids: Vec::new(),
-                });
-                if plan.priority == 0 { plan.priority = priority; }
-                plan.marketing_campaign_ids.push(campaign.to_string());
-                found.push(plan);
+        for id in actions {
+            let mut plan = metadata.get(&id).cloned().unwrap_or_else(|| ClaimablePlan {
+                plan_id: id.clone(),
+                name: id.clone(),
+                description: String::new(),
+                priority,
+                starts_at: None,
+                ends_at: None,
+                entitlements: Vec::new(),
+                marketing_campaign_ids: Vec::new(),
+            });
+            if plan.priority == 0 { plan.priority = priority; }
+            if let Some(campaign) = &campaign {
+                plan.marketing_campaign_ids.push(campaign.clone());
             }
+            found.push(plan);
         }
         merge(&mut plans, found);
     }
     Ok(plans)
 }
 
-fn collect_metadata(
+fn collect(
     node: &Value,
     depth: usize,
     budget: &mut usize,
     metadata: &mut BTreeMap<String, ClaimablePlan>,
+    actions: &mut Vec<String>,
 ) {
     if depth > MAX_DEPTH || *budget == 0 { return; }
     *budget -= 1;
     match node {
         Value::Array(items) => {
             for item in items {
-                collect_metadata(item, depth + 1, budget, metadata);
+                collect(item, depth + 1, budget, metadata, actions);
                 if *budget == 0 { break; }
             }
         }
         Value::Object(fields) => {
+            if node.get("type").and_then(Value::as_str) == Some("claim_zcode_plan") {
+                if let Some(id) = node.pointer("/args/plan_id").and_then(identifier) {
+                    if !actions.iter().any(|known| known == id) {
+                        actions.push(id.to_string());
+                    }
+                }
+            }
             if let Some(plan) = parse_plan(node) {
                 match metadata.get_mut(&plan.plan_id) {
                     Some(existing) => merge_plan(existing, plan),
@@ -123,7 +140,7 @@ fn collect_metadata(
                 }
             }
             for value in fields.values() {
-                collect_metadata(value, depth + 1, budget, metadata);
+                collect(value, depth + 1, budget, metadata, actions);
                 if *budget == 0 { break; }
             }
         }

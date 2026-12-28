@@ -14,17 +14,19 @@
 //!   · 设备号跨轮复用（风控画像里的可疑项）—— 这里每轮全新（见 `checkin_device_id`）；
 //!   · 同一账号混用多套客户端身份 —— 这里只发一套 ug 画像，
 //!     换鉴权方案时也只动 `Authorization` 一个头；
-//!   · 9074 之后反复重试（参考实现有当日指数退避定时器）—— 这里不搬。
+//!   · 9074 之后反复重试（参考实现有当日指数退避定时器）—— 这里只做同轮换新设备号的小步重试，不搬当日定时器。
 //! 因此态度是「按定稿姿势碰，且每天只发该发的几次请求」。
 //!
 //! ── 一轮到底发几个请求（这是本模块的安全边界）──────────────────
 //! 状态 1 发 + （未签时）领取 1 发 + 同设备号回查 1 发 = **常态 3 发**；
-//! 请求体恒 `{}`（见 `probe_bodies`），最坏情况因 9074 不换方案而止于一发。
+//! 请求体恒 `{}`（见 `probe_bodies`），明确 9074 软拒绝时换新 16 位设备号同轮小步重试
+//! （最多额外 2 次，间隔 1.5s / 2.5s）。
 //! 撞上 `1001`（服务端作废这张 JWT）时驱动会换发新令牌后再走一轮，封顶两轮。
 //! **不搬**参考实现的当日指数退避定时器（1m→2m→…→2h、每日 10 次）：那套是
 //! 为「0 点整官方重置瞬间的洪峰」调的，而本仓的定时签到时刻由用户在设置页决定，
 //! 再叠一层后台重试会把「一天三次」变成「一天几十次」——恰好是前科的成因。
-//! 撞 9074 时如实回报、当日不再自动重试；想再试就点面板按钮，一次点击一轮。
+//! 撞 9074 时同轮换新设备号小步重试（最多额外 2 次）；仍拒则如实回报、当日不再自动重试，
+//! 想再试就点面板按钮，一次点击一轮。
 //!
 //! ── claim 的 `code:0` 是**假成功**陷阱 ──────────────────────
 //! 当日已签过的账号对**任何** device_id 都回 `code:0`（参考实现实测）。
@@ -70,9 +72,8 @@ const CODE_OK: i64 = 0;
 /// 谱系错配同样回 9074」；同族端点的另一家公开实现实测判「device 维度限流，
 /// 换张派生号就领得到」。本仓的一手记录偏向后者（空体——没有 `req_source`
 /// 可错配——撞到 9074，换一轮新 device id 十一秒后就领到了），但 11 秒的间隔
-/// 同样能解释成"名额松开"，不足以下定论。维持现状：一发即回报、当日不自动
-/// 重试。真要判别：下次撞 9074 时**复用同一个 device id** 再打一发，复用还能
-/// 过就是时间窗，复用必败才是 device 维度。
+/// 同样能解释成"名额松开"，不足以下定论。处置：同轮换新 16 位设备号小步重试
+/// （最多额外 2 次），仍拒则如实回报、当日不再自动重试。
 const CODE_REJECTED: i64 = 9074;
 
 /// 业务码：**服务端已作废这张 JWT**，而本地 `expiredAt` 看不出来。
@@ -87,6 +88,9 @@ const CODE_TOKEN_DEAD: i64 = 1001;
 /// 单次请求超时。与 `usage.rs` 同一个数：这条族没有流式，`egress` 默认的
 /// 600 秒读超时（留给 SSE 的）会把一次批量签到拖成整页转圈。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 明确 9074 软拒绝时同轮换新设备号的小步重试间隔（最多额外重试 2 次，总等待 4s）。
+const RETRY_9074_DELAYS_MS: [u64; 2] = [1_500, 2_500];
 
 /// 错误体进消息的截断长度（与 `usage.rs` 同一口径）。
 const ERROR_BODY_HEAD: usize = 200;
@@ -416,9 +420,30 @@ async fn run(
         }));
     }
 
-    // 一轮一个号，三发之间不变（见 `checkin_device_id` 的说明）
-    let device_id = checkin_device_id();
-    let before = status(base, credential, &variant, &device_id, proxy).await?;
+    // 一轮一个号，三发之间不变；明确 9074 软拒绝时换新设备号小步重试（最多额外 2 次）。
+    let mut retries = 0usize;
+    loop {
+        let device_id = checkin_device_id();
+        let row = run_round(credential, &variant, &device_id, proxy, base).await?;
+        let rejected = row.get("code").and_then(Value::as_i64) == Some(CODE_REJECTED);
+        if !rejected || retries >= RETRY_9074_DELAYS_MS.len() {
+            return Ok(row);
+        }
+        let delay = RETRY_9074_DELAYS_MS[retries];
+        retries += 1;
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+}
+
+/// 单次往返：同一 device_id 下 status → claim → 同设备号回查（对齐上游 `run_once`）。
+async fn run_round(
+    credential: &Credential,
+    variant: &str,
+    device_id: &str,
+    proxy: Option<&agent2api_provider_protocol::WireProxy>,
+    base: &str,
+) -> Result<Value, GatewayError> {
+    let before = status(base, credential, variant, device_id, proxy).await?;
     // 状态那一发自己回**非零业务码**时必须原样报成拒绝，不许退化成"活动没开"。
     // 退化是真的会发生的形状：`status_of` 对缺字段一律按 `enable=false` 收，
     // 于是 1001（这张 JWT 已被服务端作废）会被翻成「当前没有可领取的签到活动」
@@ -426,26 +451,26 @@ async fn run(
     if before.code != CODE_OK {
         return Ok(complete(
             Outcome::Rejected(before.code, before.message.clone()),
-            &device_id,
+            device_id,
         ));
     }
     if !before.enable || before.done_today() {
         // 这一条分支根本没打领取；`decide` 在读 claim 之前就返回了，给一个空响应占位。
-        return Ok(complete(decide(&before, &Status::default(), None), &device_id));
+        return Ok(complete(decide(&before, &Status::default(), None), device_id));
     }
-    let claim = claim(base, credential, &variant, &device_id, proxy).await?;
+    let claim = claim(base, credential, variant, device_id, proxy).await?;
     if claim.code != CODE_OK {
         // 拒绝行要把第一发的状态读数带上（`with_status_probe`）—— 未知码的含义
         // 只能从「状态说什么 × 领取拒不拒」这个组合里夹出来。
         return Ok(with_status_probe(
-            complete(decide(&before, &claim, None), &device_id),
+            complete(decide(&before, &claim, None), device_id),
             &before,
         ));
     }
     // 同设备号回查。回查本身失败（网络/会话）时按"未确认"处理 ——
     // 一发没被确认的 claim 报成成功，就是给用户一个假成功。
-    let after = status(base, credential, &variant, &device_id, proxy).await.ok();
-    Ok(complete(decide(&before, &claim, after.as_ref()), &device_id))
+    let after = status(base, credential, variant, device_id, proxy).await.ok();
+    Ok(complete(decide(&before, &claim, after.as_ref()), device_id))
 }
 
 /// 判定 → 界面与日志消费的 `{success, msg, ...}`。
@@ -515,8 +540,8 @@ fn complete(outcome: Outcome, device_id: &str) -> Value {
                 // 两种读法都写出来，因为一手记录只到"偏向"的程度。
                 format!(
                     "官方拒绝本次签到（{code}）：{reason}；这一码有两说 —— 参考实现判产品谱系/设备画像错配，\
-                     同族端点的外部实测判「按 device id 限流、换张派生号就领得到」。本轮只发了一发，\
-                     当日不再自动重试，想再试就再点一次签到"
+                     同族端点的外部实测判「按 device id 限流、换张派生号就领得到」。已在本轮换新设备号\
+                     小步重试 2 次仍被拒，当日不再自动重试，想再试就再点一次签到"
                 )
             } else if code == CODE_TOKEN_DEAD {
                 format!(
