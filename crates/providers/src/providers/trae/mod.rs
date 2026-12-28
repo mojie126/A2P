@@ -77,11 +77,14 @@ pub(crate) mod refresh;
 pub(crate) mod session;
 pub(crate) mod stream;
 pub(crate) mod usage;
+pub(crate) mod v5_media;
+pub(crate) mod v5_proto;
+pub(crate) mod v5_stream;
+pub(crate) mod v5_tools;
 
 /// 上游主机。CN 与 SOLO 共用；`api.trae.cn` / `api.trae.com.cn` 是
 /// OAuth 与积分那条链的 host（见 `credentials.rs`）。
 pub const AGENT_BASE_URL: &str = "https://trae-api-cn.mchost.guru";
-pub const CHAT_PATH: &str = "/api/agent/v3/llm_utils_chat";
 pub const MODELS_PATH: &str = "/api/ide/v1/get_detail_param";
 /// 一次获取各聊天 function 的目录，模型读数与请求路由一起归并。
 pub const BATCH_MODELS_PATH: &str = "/api/ide/v1/batch_get_detail_param";

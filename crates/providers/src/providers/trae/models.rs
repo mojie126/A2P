@@ -4,6 +4,7 @@
 //! 对外模型和 function / model_name 路由来自同一次解析，刷新失败保留旧清单。
 //! 磁盘上的对外目录由宿主管理；插件重启后的首个请求会补拉该账号的路由。
 
+#![allow(dead_code)]
 use std::collections::{HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;

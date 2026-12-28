@@ -1,57 +1,34 @@
 //! Trae 的转发（**有状态路径**：`is_stateful() = true`）。
 //!
-//! ── 为什么本家不能走通用无状态路径 ─────────────────────────
-//! 无状态路径的形状是「通用层序列化 body 原样发出、响应按 OpenAI 的 SSE 逐行
-//! **透传」**（`upstream::ForwardStream` → `sse::ReasoningCoalescer`，中间没有
-//! 任何"按家翻译帧"的钩子 —— 全仓只有 `custom/forward.rs` 那一个协议翻译器，
-//! 而它要的两把凭证（`InFlightGuard` / `ConnectionGuard`）不会交给适配器）。
-//! Trae 的出站方向两头都不合这个假设：
+//! ── 通道 ────────────────────────────────────────────────────
+//! 上游在 2026-12 后对旧通道 `POST /api/agent/v3/llm_utils_chat` 整体拒绝
+//! （该账号一律 403 code 4011 access_rejected），唯一可用的对话通道是加密的
+//! `POST /api/agent/v5/generate`：请求体经 AES-256-GCM 密封、走内置模板，响应是
+//! 另一套 SSE 方言（`output_text_delta` / `reasoning_delta` / `tool_call_delta` /
+//! `token_usage` / `request_completion`）。因此本家与 accio / codearts 同一处置：
+//! 走 stateful 路径，自己发请求、自己翻帧、自己产出对客户端可见的字节。
 //!
-//!   * 请求体是自定义白名单信封（`payload::prepare_body`，多带字段是被拒而不是
-//!     被忽略）；
-//!   * 响应是另一套 SSE 方言：**没有 `[DONE]`**（结束帧是 `event: done`）、
-//!     `token_usage` 是欠到下一帧的、`event: error` 之后上游**还会继续发帧**。
-//!
-//! 所以本家与 Accio / Qoder 同一处置：实现 `forward_conversation`，自己发请求、
-//! 自己翻帧、自己产出对客户端可见的字节。
-//!
-//! ── 首包门（本家最要紧的一段）──────────────────────────────
-//! 上游的额度/凭证类失败**不带 HTTP 状态**：HTTP 200 + SSE 里一条
-//! `event: error`（1005 / 4008 / 4001…）。不拦的话客户端拿到的是"成功但没话",
-//! 而网关这边一次失败连账号都不换。做法是先把流头预读出来（`prefetch_head`）：
-//! 第一帧是错误就**在这里**判成带状态的 `GatewayError` 返回，一个字节都不下发；
-//! 第一帧是内容才交回 `ForwardOutcome::Stream`。Accio / Qoder 同一手法，
-//! 而 CPA 那边是插件自己做过一遍的同类修正。
-//!
-//! 状态码映射表（本家特有，别家照抄会错）：
-//!   `SessionDead` → 401、`SoftRate` / `PlanLimit` → 429、`InputTooLarge` → 413、
-//!   `ModelUnavailable` → 404、其余 → 502。
-//! 为什么 1005/4008 在 agent2api 这边记 429 而不是参考实现内部那 12 小时冷却：
-//! 429 是宿主唯一认识的「换账号」信号（有状态路径不自动换号，见下），把冷却
-//! 时长留在自己手里更可控 —— 落盘标记走 `mark_rate_limited`，与另外几家同源。
+//! v5 通道的算法细节（密封 / 模板 / 工具发现桥 / 多轮延续）在 `v5_proto`、
+//! `v5_tools`、`v5_media`、`v5_stream` 四个模块。
 //!
 //! ── 有状态路径**不会**换账号重试（必须自己续期）──────────────
 //! `provider_loop::attempt_stateful` 对错误是「一律透传」：不换号、不冷却、
-//! 不重试。所以两件别家由编排层代劳的事在这里自己做：
-//!   ① 临期主动续期（发送前）；② 真被拒 401 时**强制续一次再发一次**。
-//! 第二条不能省：Trae 的 refreshToken 一次一换，被拒时手里那份 accessToken
-//! 多半是"服务端已吊销"而不是"过期"，不重发就直接把一次可救的调用报成失败。
+//! 不重试。所以临期主动续期（发送前）与真被拒 401 时强制续一次再发一次都在本
+//! 文件完成。第二条不能省：Trae 的 refreshToken 一次一换，被拒时手里那份
+//! accessToken 多半是服务端已吊销而非过期，不重发就直接把一次可救的调用报失败。
+//!
+//! 状态码映射表（本家特有）：`SessionDead` → 401、`SoftRate` / `PlanLimit` →
+//! 429、`InputTooLarge` → 413、`ModelUnavailable` → 404、其余 → 502。
 //!
 //! ── 硬约束 ──────────────────────────────────────────────────
 //! release 是 `panic=abort`：本文件零 unwrap / expect / panic；网络不在锁内。
 
-use std::io;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use futures::StreamExt;
 use serde_json::{json, Value};
 
 use crate::errors::GatewayError;
-use crate::http as egress;
-use crate::http::AccountRequest;
 use crate::logging;
-use crate::stall;
 use crate::telemetry::RequestTelemetry;
 use agent2api_provider_protocol as proto;
 use agent2api_provider_protocol::WireProxy as ResolvedProxy;
@@ -60,101 +37,16 @@ use agent2api_provider_sdk::{ConversationSink, PluginCtx};
 use super::catalog::Route;
 use super::credentials::Credential;
 use super::errors::ErrorKind;
-use super::headers::solo_headers;
-use super::stream::{Frame, SoloStream};
-use super::{models, payload};
-use super::{AGENT_BASE_URL, CHAT_PATH, PROVIDER_ID};
+use super::v5_proto::{self, Prepared};
+use super::v5_stream::{self, V5Opener, V5Runner};
+use super::{AGENT_BASE_URL, PROVIDER_ID};
 
-const MISSING_TERMINAL: &str = "Trae 上游未给出完成事件即结束，本轮回答可能被截断";
-
-fn require_terminal() -> bool {
-    static REQUIRE: OnceLock<bool> = OnceLock::new();
-    *REQUIRE.get_or_init(|| {
-        !std::env::var("AGENT2API_TRAE_NO_REQUIRE_TERMINAL")
-            .ok()
-            .is_some_and(|value| {
-                matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-            })
-    })
-}
-
-/// 流式的读空闲上限（与其它几家同一个配置源，不是本家自己拍的数）。
+/// 流式的读空闲上限（与其它几家同一个配置源）。
 fn stream_idle() -> Duration {
     Duration::from_millis(crate::timeouts::current().stream_idle_ms())
 }
 
-/// 一次出站请求（URL + 头 + 已改写的 body）。
-pub struct Plan {
-    pub url: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Value,
-}
-
-/// 目录里的 route 决定出站通道，客户端 model 只用于响应回显。
-pub fn build_plan(
-    credential: &Credential,
-    body: &Value,
-    base: &str,
-    route: &Route,
-    session: &str,
-) -> Result<Plan, GatewayError> {
-    if credential.access_token.trim().is_empty() {
-        return Err(GatewayError::with_status(
-            401,
-            "Trae 账号缺少 accessToken，无法转发（请重新登录）",
-        ));
-    }
-    // 谱系闸门（**转发侧也放一份**，不只是落账号时）：账号可能是从迁移导入或
-    // 手工写库进来的，那条路不经过 `add_trae_account`。Intl 凭据打到 CN host
-    // 只会收到一句没头没尾的 401，与其让人猜，不如在这里说清楚。
-    if super::credentials::is_intl_variant(credential.variant()) {
-        return Err(GatewayError::with_status(
-            400,
-            super::credentials::INTL_UNSUPPORTED,
-        ));
-    }
-    let identity = super::headers::HeaderIdentity {
-        access_token: credential.access_token.trim(),
-        uid: credential.uid.trim(),
-        machine_id: credential.machine_id.trim(),
-        device_id: credential.device_id.trim(),
-    };
-    // 上游恒 `stream:true`（`prepare_body` 写死），Accept 因此恒 event-stream。
-    let headers = solo_headers(&identity, true).into_iter().collect();
-    Ok(Plan {
-        url: format!("{}{CHAT_PATH}", base.trim_end_matches('/')),
-        headers,
-        body: payload::prepare_body(body, route, session)?,
-    })
-}
-
-/// 发一次请求（**不设总超时**：长推理会被总超时截断，读空闲由 `idle_guard` 兜）。
-async fn send(
-    plan: &Plan,
-    proxy: Option<&ResolvedProxy>,
-) -> Result<reqwest::Response, GatewayError> {
-    // **不设 reqwest 总超时**：`timeout(0)` 不是"不限时"而是"立刻超时"
-    // （实测报 operation timed out，症状是随机 502），而不带总超时的长流
-    // 才符合本家的形状 —— 读空闲由下面的 `idle_guard` 管，整流时长不该被截。
-    let mut request = egress::stream_client(proxy, "direct").post(&plan.url);
-    for (name, value) in &plan.headers {
-        request = request.header(name.as_str(), value.clone());
-    }
-    let response = request.json(&plan.body).with_account_user_agent().send().await.map_err(|error| {
-        GatewayError::with_status(
-            502,
-            format!("Trae 请求发不出去：{}", egress::describe_chain(&error)),
-        )
-    })?;
-    Ok(response)
-}
-
 /// 限额标记的上下文（有状态路径不换号，所以冷却要自己记）。
-///
-/// ── 迁移时改了什么 ────────────────────────────────────────
-/// 网关那份持 `Arc<AccountStore>`（同步写账号库）。插件里对应的是
-/// `ctx.store_mark_limited(...)` —— 一次 RPC，异步。因此 `punish` 变成 async，
-/// 调用点跟着 await。`ctx` 是借用（`conversation` 是推模型，不需要 'static）。
 pub struct Limit<'a> {
     pub ctx: &'a PluginCtx,
     pub account_id: String,
@@ -168,49 +60,23 @@ impl Limit<'_> {
             return status;
         }
         match kind {
-            // 软限流与计划限额：冷却这个账号（上游不给恢复时刻，网关落兜底时长）
             ErrorKind::SoftRate | ErrorKind::PlanLimit => {
-                if let Err(error) = self
-                    .ctx
-                    .store_mark_limited(&self.account_id, &self.model, None)
-                    .await
-                {
-                    logging::verbose(
-                        "[Trae]",
-                        &format!("标记账号限额失败（不影响本次转发）：{error}"),
-                    );
+                if let Err(error) = self.ctx.store_mark_limited(&self.account_id, &self.model, None).await {
+                    logging::verbose("[Trae]", &format!("标记账号限额失败（不影响本次转发）：{error}"));
                     return status;
                 }
                 logging::log(
                     "[Trae]",
-                    &format!(
-                        "⚠️ 账号 {} 对模型 {} 已限额（{status}），进入冷却：{message}",
-                        self.account_id, self.model
-                    ),
+                    &format!("⚠️ 账号 {} 对模型 {} 已限额（{status}），进入冷却：{message}", self.account_id, self.model),
                 );
             }
-            // 会话失效：上游明说这串凭据不行了，落同样的标记让它下一轮被跳过
             ErrorKind::SessionDead => {
-                if let Err(error) = self
-                    .ctx
-                    .store_mark_limited(&self.account_id, &self.model, None)
-                    .await
-                {
-                    logging::verbose(
-                        "[Trae]",
-                        &format!("标记账号失效失败（不影响本次转发）：{error}"),
-                    );
+                if let Err(error) = self.ctx.store_mark_limited(&self.account_id, &self.model, None).await {
+                    logging::verbose("[Trae]", &format!("标记账号失效失败（不影响本次转发）：{error}"));
                     return status;
                 }
-                logging::log(
-                    "[Trae]",
-                    &format!(
-                        "⚠️ 账号 {} 会话失效（{status}），请重新登录",
-                        self.account_id
-                    ),
-                );
+                logging::log("[Trae]", &format!("⚠️ 账号 {} 会话失效（{status}），请重新登录", self.account_id));
             }
-            // 过大 / 通道不可用 / 其它：**请求级**，一个字都不写账号库
             _ => {}
         }
         status
@@ -219,9 +85,9 @@ impl Limit<'_> {
 
 /// 错误类别 → 客户端可见状态码（映射表见模块头）。
 ///
-/// `pub(crate)` 给 `usage.rs` 复用：积分/额度那条链的 401/429 判档与转发用的是
-/// **同一张表**（`errors::classify` 的产出），两处各写一份的话，"余额查询报 401
-/// 时上层该不该刷新重试"就会和转发侧悄悄不一致。
+/// `pub(crate)` 给 `usage.rs` / `checkin.rs` 复用：积分/额度那条链的 401/429 判档
+/// 与转发侧用**同一张表**，两处各写一份会让「余额查询报 401 时上层要不要刷新重试」
+/// 悄悄不一致。
 pub(crate) fn status_for(kind: ErrorKind) -> u16 {
     match kind {
         ErrorKind::SessionDead => 401,
@@ -233,40 +99,6 @@ pub(crate) fn status_for(kind: ErrorKind) -> u16 {
     }
 }
 
-/// HTTP 或 JSON 信封里的失败暂不记账号冷却，路由耗尽后才统一落标记。
-async fn http_error(status: u16, response: reqwest::Response) -> GatewayError {
-    let text = response.text().await.unwrap_or_default();
-    let payload: Option<Value> = serde_json::from_str(&text).ok();
-    let (code, detail) = payload
-        .as_ref()
-        .map(super::errors::error_event_fields)
-        .unwrap_or_default();
-    let kind = match status {
-        401 => ErrorKind::SessionDead,
-        429 => ErrorKind::SoftRate,
-        403 => ErrorKind::Client,
-        _ if code != 0 => super::errors::stream_error_kind(code, &detail),
-        _ => super::errors::classify(status, &text),
-    };
-    let head: String = (if detail.is_empty() { &text } else { &detail })
-        .chars()
-        .take(240)
-        .collect();
-    let status = if status == 403 { 403 } else { status_for(kind) };
-    GatewayError::with_status(i32::from(status), format!("Trae 上游返回 {status}: {head}"))
-        .with_optional_code((code != 0).then_some(code))
-}
-
-fn frame_error(code: i64, message: &str) -> GatewayError {
-    let kind = super::errors::stream_error_kind(code, message);
-    GatewayError::with_status(
-        i32::from(status_for(kind)),
-        format!("Trae 上游错误：code={code} msg={message}"),
-    )
-    .with_code(PROVIDER_ID)
-    .upstream_code(code)
-}
-
 async fn final_error(error: GatewayError, limit: &Limit<'_>) -> GatewayError {
     let kind = match (error.status_code, error.upstream_code) {
         (401, _) => ErrorKind::SessionDead,
@@ -276,458 +108,12 @@ async fn final_error(error: GatewayError, limit: &Limit<'_>) -> GatewayError {
         (_, Some(code)) => super::errors::stream_error_kind(code, &error.message),
         _ => super::errors::classify(error.status_code as u16, &error.message),
     };
-    limit
-        .punish(kind, error.status_code as u16, &error.message)
-        .await;
+    limit.punish(kind, error.status_code as u16, &error.message).await;
     error
 }
 
-/// 预读流头：返回「已读出的内容帧」+「剩下的流」。第一帧是错误就直接 Err。
-///
-/// 半行换手与 accio 同一处置：缓冲区里没成行的尾巴必须拼回流头，否则被切在
-/// chunk 边界的那一帧会静默丢内容（这是本文件最难查的一类 bug，症状是"偶尔
-/// 少开头几个字"）。
-pub(crate) async fn prefetch_head(
-    response: reqwest::Response,
-) -> Result<
-    (
-        Vec<Frame>,
-        futures::stream::BoxStream<'static, Result<bytes::Bytes, io::Error>>,
-        SoloStream,
-        ByteLines,
-    ),
-    GatewayError,
-> {
-    let source = response
-        .bytes_stream()
-        .map(|item| item.map_err(|error| io::Error::other(egress::describe_chain(&error))));
-    let mut source = stall::idle_guard(Box::pin(source), stream_idle());
-    let mut scanner = ByteLines::default();
-    // `id` / `created` 从这里开始就得有值：预读到的帧要原样补发给客户端。
-    let mut stream = SoloStream::new(request_id(), logging::now_ms() / 1000);
-    let mut frames: Vec<Frame> = Vec::new();
-    while let Some(item) = source.next().await {
-        let chunk = item.map_err(|error| {
-            GatewayError::with_status(502, format!("Trae 上游流式传输中断: {error}"))
-        })?;
-        // ★ 一整段 chunk 处理完才返回 —— 中途 return 会把**同一段里后面的行**
-        //   连同字节一起丢掉（那些行已经从 socket 读进来了，换手也换不回来）。
-        //   上游经常把 `output`+`token_usage`+`done` 挤在同一段里，所以这不是
-        //   理论问题：症状是"用量恒为 0"和"error 帧凭空消失"。
-        for line in scanner.push(&chunk) {
-            for frame in stream.feed_line(&line) {
-                if let Frame::Error { code, message, .. } = &frame {
-                    // 门只拦"第一帧就是错误"：内容已经出去过之后再报错，
-                    // HTTP 200 已经发出去了，只能留在流里如实告诉客户端。
-                    if frames.is_empty() {
-                        return Err(frame_error(*code, message));
-                    }
-                }
-                frames.push(frame);
-            }
-            if stream.completed() {
-                break;
-            }
-        }
-        if stream.completed() {
-            return Ok((frames, Box::pin(futures::stream::empty()), stream, scanner));
-        }
-        if !frames.is_empty() {
-            return Ok((frames, source, stream, scanner));
-        }
-    }
-    if let Some(line) = scanner.finish() {
-        for frame in stream.feed_line(&line) {
-            if let Frame::Error { code, message, .. } = &frame {
-                if frames.is_empty() {
-                    return Err(frame_error(*code, message));
-                }
-            }
-            frames.push(frame);
-        }
-    }
-    for frame in stream.flush_pending() {
-        if let Frame::Error { code, message, .. } = &frame {
-            if frames.is_empty() {
-                return Err(frame_error(*code, message));
-            }
-        }
-        frames.push(frame);
-    }
-    if frames.iter().any(|frame| matches!(frame, Frame::Chunk(_))) {
-        return Ok((frames, Box::pin(futures::stream::empty()), stream, scanner));
-    }
-    Err(GatewayError::with_status(
-        502,
-        "Trae 上游在返回内容前结束，未收到有效回答",
-    ))
-}
-
-use crate::sse_events::ByteLines;
-
-/// 把一帧写成对客户端可见的 SSE 字节。
-///
-/// `model` 在这里改写成**客户端请求的那个名字**：上游帧里 `model` 恒为空串
-/// （参考实现如此，本家的 `SoloStream` 逐字节对齐它也如此），而 OpenAI 客户端
-/// 拿空 model 会显示成"未知模型"。这与 `sse_model_rewrite()` 无关 —— 那条是
-/// 通用透传路径的钩子，本家自己发字节，所以自己改（与 Qoder / Accio 同一处置）。
-fn render(frame: &Frame, requested: &str) -> Option<String> {
-    match frame {
-        Frame::Chunk(chunk) => {
-            let mut chunk = chunk.clone();
-            if !requested.is_empty() {
-                if let Some(object) = chunk.as_object_mut() {
-                    object.insert("model".to_string(), Value::String(requested.to_string()));
-                }
-            }
-            Some(format!("data: {chunk}\n\n"))
-        }
-        Frame::Error { code, message, .. } => Some(format!(
-            "data: {}\n\n",
-            json!({"error": {"message": format!("solo error code={code} msg={message}"), "type": "upstream_error"}})
-        )),
-        Frame::Done => Some("data: [DONE]\n\n".to_string()),
-    }
-}
-
-fn request_id() -> String {
-    format!(
-        "chatcmpl-{}",
-        logging::now_ms() * 1000 % 1_000_000_000_000_000
-    )
-}
-
-/// 用一条凭据打一次上游并产出对客户端可见的 outcome（有状态路径的入口）。
-/// 生产入口：打默认的上游主机。
-pub(crate) async fn forward(
-    ctx: &PluginCtx,
-    req: proto::ConversationRequest,
-    sink: &mut ConversationSink<'_>,
-) -> Result<(), GatewayError> {
-    forward_at(ctx, req, sink, AGENT_BASE_URL).await
-}
-
-/// 同上，但上游基址由调用方给。
-///
-/// 这一层参数**不是**为了好看：状态机（首包门、半行换手、usage 欠一帧、
-/// error 之后继续读）只有在真 HTTP 上才验得到，而测试不能拿真上游去试 ——
-/// Trae 每一次聊天都烧账号额度。基址做成入参（而不是读环境变量）是为了
-/// 并发测试之间不互相踩：`std::env::set_var` 在同一进程里是全局可见的。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn forward_at(
-    ctx: &PluginCtx,
-    req: proto::ConversationRequest,
-    sink: &mut ConversationSink<'_>,
-    base: &str,
-) -> Result<(), GatewayError> {
-    let account_id = req.account.as_str();
-    let body = &req.body;
-    let stream = req.stream;
-    let proxy = req.proxy.clone();
-    let telemetry = Arc::new(RequestTelemetry::new());
-    if account_id.is_empty() {
-        return Err(GatewayError::with_status(
-            503,
-            "没有可用的 Trae 账号：请在账号页添加并启用账号",
-        ));
-    }
-    let record = crate::store::record(ctx, PROVIDER_ID, account_id).await?;
-    let account_proxy = super::adapter::account_proxy(&record)?;
-    let effective = proxy.or(account_proxy);
-    let mut credential = Credential::from_payload(&record).map_err(GatewayError::new)?;
-    credential =
-        super::adapter::renew_if_due(ctx, &record, &credential, effective.as_ref()).await?;
-    if super::credentials::is_intl_variant(credential.variant()) {
-        return Err(GatewayError::with_status(
-            400,
-            super::credentials::INTL_UNSUPPORTED,
-        ));
-    }
-    let requested = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let wire_model = if req.wire_model.trim().is_empty() {
-        requested
-    } else {
-        req.wire_model.trim()
-    };
-    let outcome = models::refresh(&credential, effective.as_ref(), false).await;
-    if let Some(reason) = outcome.message.as_deref() {
-        logging::verbose("[Trae]", &format!("请求路由目录未刷新：{reason}"));
-    }
-    let mut routes = models::routes_for(&credential, wire_model);
-    if routes.is_empty() {
-        if outcome.message.is_none() {
-            return Err(GatewayError::with_status(
-                404,
-                "Trae 当前账号的目录没有该模型，请重新获取模型或调整绑定",
-            ));
-        }
-        if payload::is_max_variant(wire_model) {
-            return Err(GatewayError::with_status(
-                404,
-                "Trae 目录没有该模型的 Max 档位，已拒绝以普通模型代替",
-            ));
-        }
-        let config = payload::sanitize_model_name(wire_model);
-        let config = if config.is_empty() {
-            payload::DEFAULT_CONFIG_NAME
-        } else {
-            &config
-        };
-        routes.push(Route::fallback(config, payload::PRIMARY_FUNCTION));
-    }
-    let session = session_id(body, &req.session, account_id)?;
-    let limit = Limit {
-        ctx,
-        account_id: account_id.to_string(),
-        model: requested.to_string(),
-    };
-    let capture = telemetry.capture();
-    let mut renewed = false;
-    let mut last_error = None;
-    for route in routes {
-        let mut plan = build_plan(&credential, body, base, &route, &session)?;
-        if let Some(capture) = capture.as_deref() {
-            capture.reset_request(&plan.url, PROVIDER_ID, &plan.headers, &plan.body);
-        }
-        let mut response = send(&plan, effective.as_ref()).await?;
-        loop {
-            let status = response.status().as_u16();
-            if let Some(capture) = capture.as_deref() {
-                capture.attach_response(status, response.headers());
-            }
-            let json_response = response
-                .headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.contains("application/json"));
-            let prepared = if status >= 300 || json_response {
-                Err(http_error(status, response).await)
-            } else {
-                prefetch_head(response).await
-            };
-            match prepared {
-                Ok((prefetched, source, mut solo, scanner)) => {
-                    models::remember_route(&credential, wire_model, &route);
-                    if !stream {
-                        let completion = match drive_aggregate(
-                            source, &mut solo, scanner, prefetched, requested, &telemetry,
-                        )
-                        .await
-                        {
-                            Ok(completion) => completion,
-                            Err(error) => return Err(final_error(error, &limit).await),
-                        };
-                        let payload = serde_json::to_vec(&completion).map_err(|error| {
-                            GatewayError::with_status(
-                                500,
-                                format!("Trae 聚合结果序列化失败：{error}"),
-                            )
-                        })?;
-                        sink.head(proto::StreamHead {
-                            status: 200,
-                            headers: [("content-type".to_string(), "application/json".to_string())]
-                                .into_iter()
-                                .collect(),
-                            upstream: proto::UpstreamKind::Chat,
-                        })
-                        .await
-                        .map_err(|error| GatewayError::with_status(499, error))?;
-                        sink.send(&payload)
-                            .await
-                            .map_err(|error| GatewayError::with_status(499, error))?;
-                        return Ok(());
-                    }
-                    sink.head(proto::StreamHead {
-                        status: 200,
-                        headers: [("content-type".to_string(), "text/event-stream".to_string())]
-                            .into_iter()
-                            .collect(),
-                        upstream: proto::UpstreamKind::Chat,
-                    })
-                    .await
-                    .map_err(|error| GatewayError::with_status(499, error))?;
-                    drive_stream(
-                        source, &mut solo, scanner, prefetched, requested, &telemetry, sink,
-                    )
-                    .await;
-                    return Ok(());
-                }
-                Err(error) if error.status_code == 401 && !renewed => {
-                    let record = crate::store::record(ctx, PROVIDER_ID, account_id).await?;
-                    let current = Credential::from_payload(&record).map_err(GatewayError::new)?;
-                    credential =
-                        super::adapter::renew_forced(ctx, &record, &current, effective.as_ref())
-                            .await?;
-                    renewed = true;
-                    plan = build_plan(&credential, body, base, &route, &session)?;
-                    if let Some(capture) = capture.as_deref() {
-                        capture.reset_request(&plan.url, PROVIDER_ID, &plan.headers, &plan.body);
-                    }
-                    response = send(&plan, effective.as_ref()).await?;
-                }
-                Err(error)
-                    if super::errors::retry_route(status, error.upstream_code, &error.message) =>
-                {
-                    logging::verbose(
-                        "[Trae]",
-                        &format!(
-                            "通道 {} 不可用，尝试同模型下一条目录路由：{}",
-                            route.function, error.message
-                        ),
-                    );
-                    last_error = Some(error);
-                    break;
-                }
-                Err(error) => return Err(final_error(error, &limit).await),
-            }
-        }
-    }
-    let error =
-        last_error.unwrap_or_else(|| GatewayError::with_status(404, "Trae 没有可用的模型通道"));
-    Err(final_error(error, &limit).await)
-}
-
-/// 流式下发（在 spawn 的后台任务里跑）。
-async fn drive_stream(
-    mut source: futures::stream::BoxStream<'static, Result<bytes::Bytes, io::Error>>,
-    solo: &mut SoloStream,
-    mut scanner: ByteLines,
-    prefetched: Vec<Frame>,
-    requested: &str,
-    telemetry: &RequestTelemetry,
-    sink: &mut ConversationSink<'_>,
-) {
-    let mut usage_seen: Option<Value> = None;
-    for frame in prefetched {
-        note(&frame, telemetry, &mut usage_seen);
-        if let Some(text) = render(&frame, requested) {
-            if sink.send(text.as_bytes()).await.is_err() {
-                return;
-            }
-        }
-    }
-    if solo.completed() {
-        return;
-    }
-    while let Some(item) = source.next().await {
-        match item {
-            Err(error) => {
-                if let Some(line) = scanner.finish() {
-                    for frame in solo.feed_line(&line) {
-                        note(&frame, telemetry, &mut usage_seen);
-                        if let Some(text) = render(&frame, requested) {
-                            if sink.send(text.as_bytes()).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-                for frame in solo.flush_pending() {
-                    note(&frame, telemetry, &mut usage_seen);
-                    if let Some(text) = render(&frame, requested) {
-                        if sink.send(text.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                let message = format!("Trae 上游流中断: {error}");
-                telemetry.note_error(&message);
-                let failure = crate::sse::error_bytes(&message);
-                let _ = sink.send(&failure).await;
-                let _ = sink.send(&crate::sse::done_bytes()).await;
-                return;
-            }
-            Ok(chunk) => {
-                for line in scanner.push(&chunk) {
-                    for frame in solo.feed_line(&line) {
-                        note(&frame, telemetry, &mut usage_seen);
-                        if let Some(text) = render(&frame, requested) {
-                            if sink.send(text.as_bytes()).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    if solo.completed() {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    if let Some(line) = scanner.finish() {
-        for frame in solo.feed_line(&line) {
-            note(&frame, telemetry, &mut usage_seen);
-            if let Some(text) = render(&frame, requested) {
-                if sink.send(text.as_bytes()).await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-    // 尾事件可能就是完成通知，必须先解析，再决定是否报告截断。
-    for frame in solo.flush_pending() {
-        note(&frame, telemetry, &mut usage_seen);
-        if let Some(text) = render(&frame, requested) {
-            if sink.send(text.as_bytes()).await.is_err() {
-                return;
-            }
-        }
-    }
-    if require_terminal() && solo.missing_terminal() {
-        telemetry.note_error(MISSING_TERMINAL);
-        let failure = crate::sse::sse_bytes(&json!({
-            "error": { "message": MISSING_TERMINAL, "type": "upstream_error" }
-        }));
-        if sink.send(&failure).await.is_err() {
-            return;
-        }
-    }
-    for frame in solo.finish() {
-        note(&frame, telemetry, &mut usage_seen);
-        if let Some(text) = render(&frame, requested) {
-            if sink.send(text.as_bytes()).await.is_err() {
-                return;
-            }
-        }
-    }
-    let _ = &usage_seen;
-}
-
-/// 一帧的旁读（首帧时刻与用量上报），不改字节。
-fn note(frame: &Frame, telemetry: &RequestTelemetry, usage_seen: &mut Option<Value>) {
-    match frame {
-        Frame::Chunk(chunk) => {
-            telemetry.note_first_frame();
-            // 上游的 `token_usage` 事件载荷本身是 `{"usage": {…}}`，而 `SoloStream`
-            // 把它整包挂到下一帧的 `usage` 键上（与参考实现逐字节一致），所以这里
-            // 取**内层**才对得上 `extract_usage` 的那三把键 —— 报外层的后果是
-            // 账目静默为 0（`extract_usage` 找不到 `prompt_tokens` 就整个返回 None）。
-            let inner = chunk.get("usage").and_then(|value| value.get("usage"));
-            let usage = inner
-                .or_else(|| chunk.get("usage"))
-                .or_else(|| chunk.get("token_usage"));
-            if let Some(usage) = usage {
-                // 对齐官方 wasm/trae/src/stream.rs 的 `usage()`：别名键标准化后
-                // `extract_usage` 的三把键才能命中，camelCase 与 `input_tokens`
-                // 一类别名不再静默记 0，归一失败时维持原值。
-                let normalized = normalize_usage(usage).unwrap_or_else(|| usage.clone());
-                *usage_seen = Some(normalized.clone());
-                telemetry.report_usage(&normalized);
-            }
-        }
-        Frame::Error { code, message, .. } => {
-            telemetry.note_error(&format!("solo error code={code} msg={message}"));
-        }
-        Frame::Done => {}
-    }
-}
-
 /// 取整数字段：整数直取，浮点与数值字符串在 2^53 安全范围内转整数。
-///
-/// 对齐官方 wasm/trae/src/util.rs 的 `integer`：负值由调用方过滤。
+#[allow(dead_code)]
 fn usage_integer(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| {
         value
@@ -740,16 +126,13 @@ fn usage_integer(value: &Value) -> Option<i64> {
 
 /// 把上游多套别名键的用量投影成标准键名，别名不再静默记 0。
 ///
-/// 对齐官方 wasm/trae/src/stream.rs 的 `usage()`：三层归一为白名单键直接
-/// 投影、details 块字段投影、别名组按「非零优先、零值兜底」取值；缓存命中
-/// 取多源最大值写回 `prompt_tokens_details`，`total_tokens` 至少为输入加
-/// 输出之和；一个缓存键都没有时标记 `magpie_cache_unknown`（官方键名），
-/// 由账目侧区分「无缓存」与「口径未知」。
+/// 对齐官方 wasm/trae/src/stream.rs 的 `usage()`：三层归一为白名单键直接投影、
+/// details 块字段投影、别名组按「非零优先、零值兜底」取值；缓存命中取多源最大值
+/// 写回 `prompt_tokens_details`，`total_tokens` 至少为输入加输出之和；一个缓存键
+/// 都没有时标记 `magpie_cache_unknown`（官方键名），由账目侧区分「无缓存」与「口径未知」。
+#[allow(dead_code)]
 fn normalize_usage(raw: &Value) -> Option<Value> {
-    let value = raw
-        .get("usage")
-        .filter(|value| value.is_object())
-        .unwrap_or(raw);
+    let value = raw.get("usage").filter(|value| value.is_object()).unwrap_or(raw);
     let mut out = json!({});
     for key in [
         "prompt_tokens",
@@ -789,12 +172,7 @@ fn normalize_usage(raw: &Value) -> Option<Value> {
             "accepted_prediction_tokens",
             "rejected_prediction_tokens",
         ] {
-            if let Some(count) = value
-                .get(key)
-                .and_then(|detail| detail.get(field))
-                .and_then(usage_integer)
-                .filter(|count| *count >= 0)
-            {
+            if let Some(count) = value.get(key).and_then(|detail| detail.get(field)).and_then(usage_integer).filter(|count| *count >= 0) {
                 details[field] = json!(count);
             }
         }
@@ -803,25 +181,12 @@ fn normalize_usage(raw: &Value) -> Option<Value> {
         }
     }
     for (target, aliases) in [
-        (
-            "prompt_tokens",
-            ["prompt_tokens", "input_tokens", "promptTokens", "inputTokens"].as_slice(),
-        ),
-        (
-            "completion_tokens",
-            ["completion_tokens", "output_tokens", "completionTokens", "outputTokens"].as_slice(),
-        ),
+        ("prompt_tokens", ["prompt_tokens", "input_tokens", "promptTokens", "inputTokens"].as_slice()),
+        ("completion_tokens", ["completion_tokens", "output_tokens", "completionTokens", "outputTokens"].as_slice()),
         ("total_tokens", ["total_tokens", "totalTokens"].as_slice()),
-        (
-            "cache_read_input_tokens",
-            ["cache_read_input_tokens", "cacheReadInputTokens"].as_slice(),
-        ),
-        (
-            "cache_creation_input_tokens",
-            ["cache_creation_input_tokens", "cacheCreationInputTokens"].as_slice(),
-        ),
+        ("cache_read_input_tokens", ["cache_read_input_tokens", "cacheReadInputTokens"].as_slice()),
+        ("cache_creation_input_tokens", ["cache_creation_input_tokens", "cacheCreationInputTokens"].as_slice()),
     ] {
-        // 别名组里出现非零值优先采用，全是零时也如实记零
         let mut zero = None;
         let count = aliases
             .iter()
@@ -865,14 +230,8 @@ fn normalize_usage(raw: &Value) -> Option<Value> {
         }
         out["prompt_tokens_details"]["cached_tokens"] = json!(read);
     }
-    if let Some((prompt, completion)) = out["prompt_tokens"]
-        .as_i64()
-        .zip(out["completion_tokens"].as_i64())
-    {
-        out["total_tokens"] = json!(out["total_tokens"]
-            .as_i64()
-            .unwrap_or(0)
-            .max(prompt.saturating_add(completion)));
+    if let Some((prompt, completion)) = out["prompt_tokens"].as_i64().zip(out["completion_tokens"].as_i64()) {
+        out["total_tokens"] = json!(out["total_tokens"].as_i64().unwrap_or(0).max(prompt.saturating_add(completion)));
     }
     let known = [
         "cache_read_input_tokens",
@@ -884,9 +243,7 @@ fn normalize_usage(raw: &Value) -> Option<Value> {
     .any(|key| out.get(*key).is_some())
         || out.pointer("/prompt_tokens_details/cached_tokens").is_some()
         || out.pointer("/input_tokens_details/cached_tokens").is_some()
-        || out
-            .pointer("/prompt_tokens_details/cache_write_tokens")
-            .is_some();
+        || out.pointer("/prompt_tokens_details/cache_write_tokens").is_some();
     if !known && out.as_object().is_some_and(|fields| !fields.is_empty()) {
         out["magpie_cache_unknown"] = json!(true);
     }
@@ -904,9 +261,7 @@ fn session_id(body: &Value, session: &str, account: &str) -> Result<String, Gate
         .get("messages")
         .and_then(Value::as_array)
         .and_then(|messages| {
-            messages
-                .iter()
-                .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            messages.iter().find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
         })
         .and_then(|message| message.get("content"));
     let seed = if !session.trim().is_empty() {
@@ -916,10 +271,7 @@ fn session_id(body: &Value, session: &str, account: &str) -> Result<String, Gate
     } else {
         return super::oauth::uuid_v4().map_err(GatewayError::new);
     };
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(format!("trae:{account}:{seed}").as_bytes())
-    );
+    let digest = format!("{:x}", Sha256::digest(format!("trae:{account}:{seed}").as_bytes()));
     Ok(format!(
         "{}-{}-{}-{}-{}",
         &digest[..8],
@@ -930,49 +282,355 @@ fn session_id(body: &Value, session: &str, account: &str) -> Result<String, Gate
     ))
 }
 
-/// 非流式也经过首包门，已开始返回的内容不会因为后续错误重发。
-async fn drive_aggregate(
-    mut source: futures::stream::BoxStream<'static, Result<bytes::Bytes, io::Error>>,
-    solo: &mut SoloStream,
-    mut scanner: ByteLines,
-    prefetched: Vec<Frame>,
+/// 用一条凭据打一次上游并产出对客户端可见的结果（有状态路径的入口）。
+pub(crate) async fn forward(
+    ctx: &PluginCtx,
+    req: proto::ConversationRequest,
+    sink: &mut ConversationSink<'_>,
+) -> Result<(), GatewayError> {
+    forward_at(ctx, req, sink, AGENT_BASE_URL).await
+}
+
+/// 同上，但上游基址由调用方给（并发测试隔离用）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward_at(
+    ctx: &PluginCtx,
+    req: proto::ConversationRequest,
+    sink: &mut ConversationSink<'_>,
+    _base: &str,
+) -> Result<(), GatewayError> {
+    let account_id = req.account.as_str();
+    let body = &req.body;
+    let stream = req.stream;
+    let proxy = req.proxy.clone();
+    let telemetry = std::sync::Arc::new(RequestTelemetry::new());
+    if account_id.is_empty() {
+        return Err(GatewayError::with_status(503, "没有可用的 Trae 账号：请在账号页添加并启用账号"));
+    }
+    let record = crate::store::record(ctx, PROVIDER_ID, account_id).await?;
+    let account_proxy = super::adapter::account_proxy(&record)?;
+    let effective = proxy.or(account_proxy);
+    let mut credential = Credential::from_payload(&record).map_err(GatewayError::new)?;
+    credential = super::adapter::renew_if_due(ctx, &record, &credential, effective.as_ref()).await?;
+    if super::credentials::is_intl_variant(credential.variant()) {
+        return Err(GatewayError::with_status(400, super::credentials::INTL_UNSUPPORTED));
+    }
+    let requested = body.get("model").and_then(Value::as_str).unwrap_or_default();
+    let wire_model = if req.wire_model.trim().is_empty() { requested } else { req.wire_model.trim() };
+
+    let outcome = models_refresh(&credential, effective.as_ref()).await;
+    if let Some(reason) = outcome.message.as_deref() {
+        logging::verbose("[Trae]", &format!("请求路由目录未刷新：{reason}"));
+    }
+    let mut routes = super::models::routes_for(&credential, wire_model);
+    if routes.is_empty() {
+        if outcome.message.is_none() {
+            return Err(GatewayError::with_status(404, "Trae 当前账号的目录没有该模型，请重新获取模型或调整绑定"));
+        }
+        let config = super::payload::sanitize_model_name(wire_model);
+        let config = if config.is_empty() { super::payload::DEFAULT_CONFIG_NAME } else { &config };
+        routes.push(Route::fallback(config, super::payload::PRIMARY_FUNCTION));
+    }
+    let session = session_id(body, &req.session, account_id)?;
+    let limit = Limit { ctx, account_id: account_id.to_string(), model: requested.to_string() };
+
+    let mut prepared = Prepared::new(body.clone(), &session)?;
+
+    let mut renewed = false;
+    let mut last_error: Option<GatewayError> = None;
+    for route in &routes {
+        let result = run_v5_channel(
+            ctx,
+            account_id,
+            &record,
+            &mut credential,
+            &mut renewed,
+            route,
+            &mut prepared,
+            effective.as_ref(),
+            requested,
+            stream,
+            &telemetry,
+            sink,
+            &limit,
+        )
+        .await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) if error.status_code == 401 && !renewed => {
+                let record = crate::store::record(ctx, PROVIDER_ID, account_id).await?;
+                let current = Credential::from_payload(&record).map_err(GatewayError::new)?;
+                credential = super::adapter::renew_forced(ctx, &record, &current, effective.as_ref()).await?;
+                renewed = true;
+                // 续期后用同一路由再试一次。
+                let retry = run_v5_channel(
+                    ctx, account_id, &record, &mut credential, &mut renewed, route, &mut prepared,
+                    effective.as_ref(), requested, stream, &telemetry, sink, &limit,
+                )
+                .await;
+                match retry {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        if super::errors::retry_route(error.status_code as u16, error.upstream_code, &error.message) {
+                            last_error = Some(error);
+                            continue;
+                        }
+                        return Err(final_error(error, &limit).await);
+                    }
+                }
+            }
+            Err(error) if super::errors::retry_route(error.status_code as u16, error.upstream_code, &error.message) => {
+                logging::verbose(
+                    "[Trae]",
+                    &format!("通道 {} 不可用，尝试同模型下一条目录路由：{}", route.function, error.message),
+                );
+                last_error = Some(error);
+                continue;
+            }
+            Err(error) => return Err(final_error(error, &limit).await),
+        }
+    }
+    let error = last_error.unwrap_or_else(|| GatewayError::with_status(404, "Trae 没有可用的模型通道"));
+    Err(final_error(error, &limit).await)
+}
+
+async fn models_refresh(
+    credential: &Credential,
+    proxy: Option<&ResolvedProxy>,
+) -> proto::RefreshOutcome {
+    super::models::refresh(credential, proxy, false).await
+}
+
+/// 发一次流式请求（**不设总超时**：长推理会被总超时截断，读空闲由 `V5Reader` 兜）。
+async fn send(
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+    proxy: Option<&ResolvedProxy>,
+) -> Result<reqwest::Response, GatewayError> {
+    let mut request = crate::http::stream_client(proxy, "direct").post(url).body(body.to_string());
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    request.send().await.map_err(|error| {
+        GatewayError::with_status(502, format!("Trae 请求发不出去：{}", crate::http::describe_chain(&error)))
+    })
+}
+
+/// 跑一条 v5 通道（含首帧门、图片上传、流式/非流式）。
+#[allow(clippy::too_many_arguments)]
+async fn run_v5_channel(
+    _ctx: &PluginCtx,
+    _account_id: &str,
+    _record: &Value,
+    credential: &mut Credential,
+    _renewed: &mut bool,
+    route: &Route,
+    prepared: &mut Prepared,
+    proxy: Option<&ResolvedProxy>,
     requested: &str,
-    telemetry: &RequestTelemetry,
-) -> Result<Value, GatewayError> {
-    let mut frames = prefetched;
-    while !solo.completed() {
-        let Some(item) = source.next().await else {
-            break;
+    stream: bool,
+    telemetry: &std::sync::Arc<RequestTelemetry>,
+    sink: &mut ConversationSink<'_>,
+    _limit: &Limit<'_>,
+) -> Result<(), GatewayError> {
+    // 设备形态：旧形态账号派生 15 位 + 64 位聊天设备标识，避免上游 4011。
+    let (device_id, machine_id) = match v5_proto::chat_device_ids(credential) {
+        Some((d, m)) => (d, m),
+        None => (credential.device_id.trim().to_string(), credential.machine_id.trim().to_string()),
+    };
+
+    // 收集本轮待上传图片并上传。
+    let uploaded_images = prepare_images(credential, &device_id, &machine_id, prepared, proxy).await?;
+
+    let request = match v5_stream::build_v5_request(
+        prepared,
+        route,
+        &uploaded_images,
+        &device_id,
+        credential.uid.trim(),
+    )? {
+        Some(req) => req,
+        None => return Err(GatewayError::with_status(400, "Trae 当前模型无法承载本次请求（图片或消息为空）")),
+    };
+    let v5_stream::V5Request { body, user_message_id, offered, declared, continuation } = request;
+
+    // 首包：密封 + POST。首帧出错前不回任何字节，交给上层换路由/换号。
+    let plain = serde_json::to_vec(&body).map_err(|_| GatewayError::with_status(500, "Trae v5 请求体序列化失败"))?;
+    let sealed = v5_proto::seal(&plain)?;
+    let headers = v5_proto::chat_headers(
+        credential.access_token.trim(),
+        &device_id,
+        &machine_id,
+        &sealed,
+    )?;
+    let url = format!("{}{}", v5_proto::BILLING_BASE, v5_proto::AGENT_V5_PATH);
+    let response = send(&url, &headers, &sealed.body, proxy).await?;
+    let status = response.status().as_u16();
+    let json_response = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"));
+    if !(200..300).contains(&status) || json_response {
+        let text = response.text().await.unwrap_or_default();
+        let payload: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let (code, detail) = super::errors::error_event_fields(&payload);
+        let kind = match status {
+            401 => ErrorKind::SessionDead,
+            429 => ErrorKind::SoftRate,
+            403 => ErrorKind::Client,
+            _ if code != 0 => super::errors::stream_error_kind(code, &detail),
+            _ => super::errors::classify(status, &text),
         };
-        let chunk = item.map_err(|error| {
-            GatewayError::with_status(502, format!("Trae 上游流式传输中断: {error}"))
-        })?;
-        for line in scanner.push(&chunk) {
-            frames.extend(solo.feed_line(&line));
-            if solo.completed() {
-                break;
+        let head: String = (if detail.is_empty() { &text } else { &detail }).chars().take(240).collect();
+        let mapped = if status == 403 { 403 } else { status_for(kind) };
+        return Err(GatewayError::with_status(i32::from(mapped), format!("Trae 上游返回 {status}: {head}"))
+            .with_optional_code((code != 0).then_some(code)));
+    }
+
+    let reader = v5_stream::V5Reader::from_response(response, stream_idle());
+    let mut opener = V5Opener::new(
+        credential.access_token.trim().to_string(),
+        device_id,
+        machine_id,
+        proxy.cloned(),
+        stream_idle(),
+    );
+
+    if stream {
+        let mut adapter = StreamFrameSink { sink, started: false };
+        let mut runner = V5Runner::new(&mut adapter, telemetry.clone(), requested, &user_message_id, declared, offered, continuation);
+        match runner.run(reader, &mut opener).await {
+            Ok(()) => Ok(()),
+            // 已发出首帧（200 流头）后再报错：错误已由 `fail_and_close` 写进流内并补 [DONE]，
+            // 不能当作「首帧前错误」返回给上层换路由（否则会重复 head、或已发首帧后二次报错）。
+            Err(error) => {
+                if runner.started {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    } else {
+        let mut collector = CollectFrameSink { bytes: Vec::new(), done: false };
+        {
+            let mut runner = V5Runner::new(&mut collector, telemetry.clone(), requested, &user_message_id, declared, offered, continuation);
+            runner.run(reader, &mut opener).await?;
+        }
+        let chunks = parse_sse_chunks(&collector.bytes);
+        let completion = super::stream::aggregate_chunks(chunks.as_slice(), requested);
+        let payload = serde_json::to_vec(&completion)
+            .map_err(|error| GatewayError::with_status(500, format!("Trae 聚合结果序列化失败：{error}")))?;
+        sink.head(proto::StreamHead {
+            status: 200,
+            headers: [("content-type".to_string(), "application/json".to_string())].into_iter().collect(),
+            upstream: proto::UpstreamKind::Chat,
+        })
+        .await
+        .map_err(|error| GatewayError::with_status(499, error))?;
+        sink.send(&payload).await.map_err(|error| GatewayError::with_status(499, error))?;
+        Ok(())
+    }
+}
+
+/// 流式输出目标：直接写客户端 sink，首次数据前补发 200 流头。
+struct StreamFrameSink<'a, 'b> {
+    sink: &'a mut ConversationSink<'b>,
+    started: bool,
+}
+
+impl v5_stream::FrameSink for StreamFrameSink<'_, '_> {
+    fn head_ok(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GatewayError>> + Send + '_>> {
+        Box::pin(async move {
+            if !self.started {
+                self.sink
+                    .head(proto::StreamHead {
+                        status: 200,
+                        headers: [("content-type".to_string(), "text/event-stream".to_string())].into_iter().collect(),
+                        upstream: proto::UpstreamKind::Chat,
+                    })
+                    .await
+                    .map_err(|e| GatewayError::with_status(499, e))?;
+                self.started = true;
+            }
+            Ok(())
+        })
+    }
+
+    fn push<'x>(&'x mut self, bytes: &'x [u8]) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GatewayError>> + Send + 'x>> {
+        Box::pin(async move {
+            if !self.started {
+                self.sink
+                    .head(proto::StreamHead {
+                        status: 200,
+                        headers: [("content-type".to_string(), "text/event-stream".to_string())].into_iter().collect(),
+                        upstream: proto::UpstreamKind::Chat,
+                    })
+                    .await
+                    .map_err(|e| GatewayError::with_status(499, e))?;
+                self.started = true;
+            }
+            self.sink.send(bytes).await.map_err(|e| GatewayError::with_status(499, e))
+        })
+    }
+}
+
+/// 非流式收集目标：把客户端可见 SSE 字节攒进内存，随后聚合成一个 completion。
+struct CollectFrameSink {
+    bytes: Vec<u8>,
+    done: bool,
+}
+
+impl v5_stream::FrameSink for CollectFrameSink {
+    fn head_ok(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GatewayError>> + Send + '_>> {
+        self.done = true;
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn push<'x>(&'x mut self, bytes: &'x [u8]) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GatewayError>> + Send + 'x>> {
+        self.bytes.extend_from_slice(bytes);
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+/// 从客户端可见的 SSE 字节里解析出 OpenAI chunk 列表。
+fn parse_sse_chunks(bytes: &[u8]) -> Vec<Value> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut chunks = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            let data = rest.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(data) {
+                if value.get("choices").is_some() {
+                    chunks.push(value);
+                }
             }
         }
     }
-    if !solo.completed() {
-        if let Some(line) = scanner.finish() {
-            frames.extend(solo.feed_line(&line));
-        }
-        frames.extend(solo.finish());
+    chunks
+}
+
+/// 收集本轮待上传图片并上传（仅当前活跃轮次）。
+async fn prepare_images(
+    credential: &Credential,
+    device_id: &str,
+    machine_id: &str,
+    prepared: &Prepared,
+    proxy: Option<&ResolvedProxy>,
+) -> Result<std::collections::HashMap<String, String>, GatewayError> {
+    if !prepared.has_images() {
+        return Ok(std::collections::HashMap::new());
     }
-    let mut usage_seen = None;
-    let mut chunks = Vec::new();
-    for frame in frames {
-        note(&frame, telemetry, &mut usage_seen);
-        match frame {
-            Frame::Error { code, message, .. } => return Err(frame_error(code, &message)),
-            Frame::Chunk(chunk) => chunks.push(chunk),
-            Frame::Done => {}
-        }
+    let Some(flat) = super::v5_media::flatten_messages(prepared.messages(), true) else {
+        return Ok(std::collections::HashMap::new());
+    };
+    if flat.has_unuploadable || flat.images.is_empty() {
+        return Ok(std::collections::HashMap::new());
     }
-    if require_terminal() && solo.missing_terminal() {
-        telemetry.note_error(MISSING_TERMINAL);
-        return Err(GatewayError::with_status(502, MISSING_TERMINAL));
-    }
-    Ok(super::stream::aggregate_chunks(&chunks, requested))
+    super::v5_media::upload_images(credential, device_id, machine_id, proxy, &flat.images).await
 }

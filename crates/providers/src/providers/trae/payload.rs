@@ -4,6 +4,7 @@
 //! tools 的 parameters 必须序列化为字符串，历史 tool_calls 使用 function_call。
 //! 历史 `-solo` / `-solo-max` 只作为兼容名解析，不能据此选择聊天通道或推断 Max 权益。
 
+#![allow(dead_code)]
 use serde_json::{json, Value};
 
 use super::catalog::Route;

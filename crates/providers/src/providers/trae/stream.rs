@@ -11,6 +11,7 @@
 //! 所以测试比的是解析后的 JSON；`id` 与 `created` 每次运行都不同，
 //! 向量里已归一成 `<ID>` / `<CREATED>`。
 
+#![allow(dead_code)]
 use serde_json::{json, Value};
 
 use super::errors::{error_event_fields, stream_error_kind, ErrorKind};

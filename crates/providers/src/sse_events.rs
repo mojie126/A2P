@@ -88,6 +88,7 @@ impl EventDecoder {
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 pub(crate) struct ByteLines {
     pending: Vec<u8>,
     skip_lf: bool,
@@ -95,6 +96,7 @@ pub(crate) struct ByteLines {
 }
 
 impl ByteLines {
+    #[allow(dead_code)]
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<String> {
         let mut lines = Vec::new();
         for &byte in bytes {
@@ -116,6 +118,7 @@ impl ByteLines {
         lines
     }
 
+    #[allow(dead_code)]
     pub(crate) fn finish(&mut self) -> Option<String> {
         let raw = std::mem::take(&mut self.pending);
         if raw.is_empty() { return None; }
