@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -39,7 +40,7 @@ use agent2api_provider_sdk::PluginCtx;
 
 use crate::beijing;
 use crate::errors::GatewayError;
-use crate::http::send_raw;
+use crate::http::{send_raw, ApiResponse};
 use crate::logging;
 
 use super::credentials;
@@ -312,7 +313,7 @@ async fn request_json(
 
 /// `request_json` 的通用形态：方法与附加头可指定（每日签到与新手任务的
 /// 桌面端链路需要 `X-Client-Platform` / `X-Client-Version` 头，
-/// 账单核对需要更长的超时 —— 见 `claim_daily_grant` 的说明）。
+/// 账单核对需要更长的超时 —— 见 `claim_daily` 的说明）。
 ///
 /// 其余判定链与 `request_json` 完全一致；`method` 目前只有 GET / POST 两种用法
 /// （上游的积分域没有其它方法）。
@@ -582,16 +583,20 @@ pub(super) fn mobile_client_headers() -> Vec<(String, String)> {
     ]
 }
 
-/// 小浣熊账号的每日签到（claim 形状与 WorkBuddy 的 claim_daily_checkin 对齐：
-/// `{success, msg}` —— billing::checkin 的汇总只认这两个字段）。
+/// 小浣熊账号的每日签到（新版人机验证领取优先，旧版 `setting_info` 触发兜底）。
 ///
 /// `success` 的口径是「**今日积分确有入账**」（账单核对），而不是某一步的
-/// HTTP 成败：发放是服务端在 setting_info 上按天幂等完成的，重复执行
-/// 不会重复入账，账单里看得到就是领到了。
+/// HTTP 成败：发放是服务端按天幂等完成的，重复执行不会重复入账，账单里
+/// 看得到就是领到了。
 ///
 /// 首次桌面登录奖励（一次性新手福利）**不在**本函数里 —— 它已拆到
 /// `onboarding.rs` 挂新手任务分组，见那里的模块头说明。
-pub async fn claim_daily_grant(ctx: &PluginCtx, account_id: &str) -> Result<Value, GatewayError> {
+pub async fn claim_daily(
+    ctx: &PluginCtx,
+    account_id: &str,
+    manual: bool,
+) -> Result<Value, GatewayError> {
+    let deadline = Instant::now() + Duration::from_millis(CHECKIN_BUDGET_MS as u64);
     let credentials = credentials::snapshot(ctx, account_id).await?;
     if credentials.token.trim().is_empty() {
         return Err(GatewayError::with_status(
@@ -600,97 +605,687 @@ pub async fn claim_daily_grant(ctx: &PluginCtx, account_id: &str) -> Result<Valu
         ));
     }
     let origin = main_site_url();
-
     let today = beijing::today_key();
     let mut org_headers = Vec::new();
     super::headers::append_org(&mut org_headers, &credentials.org_code)
         .map_err(|message| GatewayError::with_status(400, message))?;
-    let previous = match daily_bills(&origin, &credentials.token, &org_headers, &today).await {
-        Ok(items) => Some(
-            items
-                .into_iter()
-                .filter_map(|item| daily_grant(&item, &today))
-                .collect::<Vec<_>>(),
-        ),
-        Err(error) if error.status_code == 401 => return Err(error),
-        Err(_) => None,
-    };
-    let already_completed = previous.as_ref().is_some_and(|items| !items.is_empty());
 
-    // ① 每日积分发放触发器（按天幂等）。失败必须体现在结果里 ——
-    //    这步不成功当日就没有发放，账单核对会给出「今日未见入账」
-    let mut settings_headers = desktop_client_headers();
-    super::headers::append_org(&mut settings_headers, &credentials.org_code)
-        .map_err(|message| GatewayError::with_status(400, message))?;
-    settings_headers.push(("X-Raccoon-Language".to_string(), "zh".to_string()));
-    let settings_path = if credentials.org_code.is_empty() {
-        "/api/web/office/v3/setting_info"
+    let (claim_token, expected_points, settings) =
+        match preflight_daily(&origin, &credentials, &org_headers, account_id, &today).await? {
+            Preflight::Done(report) => return Ok(report),
+            Preflight::Ready {
+                claim_token,
+                expected_points,
+                settings,
+            } => (claim_token, expected_points, settings),
+        };
+
+    // 阶段 2 & 3：阿里云 V2 无痕验证首次可能返回 1000201（要求二次滑块/拼图），
+    // 此时 claim_token 仍有效，须开新一轮验证让前端在同一 SDK 实例里弹出二次挑战。
+    let plan_id = format!("daily_claim:{today}");
+    let plan_name = expected_points
+        .map(|points| format!("每日积分（+{points} 积分）"))
+        .unwrap_or_else(|| "每日积分领取".to_string());
+
+    for attempt in 0..MAX_CAPTCHA_ATTEMPTS {
+        let wait_for_client = manual || attempt > 0;
+        let captcha_param = match super::verification::prepare(
+            account_id,
+            &credentials.token,
+            &plan_id,
+            &plan_name,
+            wait_for_client,
+            deadline,
+        )
+        .await
+        {
+            Ok(param) => param,
+            Err(message) => {
+                let report = build_report(
+                    "captcha",
+                    0,
+                    false,
+                    message,
+                    Vec::new(),
+                    &settings,
+                    None,
+                );
+                return Ok(report);
+            }
+        };
+        match submit_daily_claim(
+            &origin,
+            &credentials,
+            &org_headers,
+            account_id,
+            &today,
+            &claim_token,
+            &captcha_param,
+            &settings,
+        )
+        .await?
+        {
+            ClaimSubmit::Done(report) => return Ok(report),
+            ClaimSubmit::CaptchaRetry => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if attempt + 1 < MAX_CAPTCHA_ATTEMPTS && remaining >= Duration::from_secs(20) {
+                    continue;
+                }
+                let report = build_report(
+                    "captcha",
+                    0,
+                    false,
+                    "人机验证未通过，请重新签到并完成验证".to_string(),
+                    Vec::new(),
+                    &settings,
+                    None,
+                );
+                return Ok(report);
+            }
+        }
+    }
+
+    Err(GatewayError::with_status(
+        428,
+        "人机验证未通过，请重新签到并完成验证",
+    ))
+}
+
+/// 签到单轮总预算（毫秒，对齐上游 `CHECKIN_BUDGET_MS`）
+const CHECKIN_BUDGET_MS: i64 = 110_000;
+
+/// 单轮人机验证最大提交尝试次数（对齐上游 `MAX_CAPTCHA_ATTEMPTS`）
+const MAX_CAPTCHA_ATTEMPTS: usize = 3;
+
+/// 领取结果未确认的保护窗口（对齐上游 `UNCONFIRMED_TTL_MS`）
+const UNCONFIRMED_TTL_MS: i64 = 120_000;
+
+/// 账号 →（记录时刻, 所属日期）；进程内状态，重启即清空
+static UNCONFIRMED: OnceLock<Mutex<HashMap<String, (i64, String)>>> = OnceLock::new();
+
+fn unconfirmed_guard() -> std::sync::MutexGuard<'static, HashMap<String, (i64, String)>> {
+    match UNCONFIRMED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn unconfirmed_active(account: &str, today: &str, now: i64) -> bool {
+    unconfirmed_guard().get(account).is_some_and(|(at, day)| {
+        day == today && *at > 0 && *at <= now && now.saturating_sub(*at) < UNCONFIRMED_TTL_MS
+    })
+}
+
+fn set_unconfirmed(account: &str, today: &str, active: bool, now: i64) {
+    let mut guard = unconfirmed_guard();
+    if active {
+        guard.insert(account.to_string(), (now, today.to_string()));
     } else {
-        "/api/web/org/user/office/v1/setting_info"
+        guard.remove(account);
+    }
+}
+
+enum Preflight {
+    Done(Value),
+    Ready {
+        claim_token: String,
+        expected_points: Option<i64>,
+        settings: Value,
+    },
+}
+
+enum ClaimSubmit {
+    Done(Value),
+    CaptchaRetry,
+}
+
+/// 构造领取报告：字段与上游 `build_report` 对齐，网关只消费其中的成功与原因。
+fn build_report(
+    outcome: &str,
+    points: i64,
+    already: bool,
+    message: String,
+    grants: Vec<Value>,
+    settings: &Value,
+    grants_error: Option<String>,
+) -> Value {
+    let completed = matches!(outcome, "claimed" | "done");
+    json!({
+        "outcome": outcome,
+        "credit": (points > 0).then(|| format!("{points} 积分")),
+        "streak": null,
+        "message": message,
+        "success": completed && !already,
+        "alreadyCompleted": already,
+        "msg": message,
+        "grantsToday": grants,
+        "settings": {
+            "popups": settings.get("point_grant_popups").cloned().unwrap_or(Value::Null),
+            "toast": settings.get("point_grant_toast").cloned().unwrap_or(Value::Null),
+            "dailyPointClaim": settings.get("daily_point_claim").cloned().unwrap_or(Value::Null),
+        },
+        "grantsError": grants_error,
+    })
+}
+
+/// 账单核对今日入账；401 原样上抛，其余失败降级为 `grantsError`。
+async fn bills_after(
+    origin: &str,
+    token: &str,
+    org_headers: &[(String, String)],
+    today: &str,
+) -> Result<(Vec<Value>, Option<String>), GatewayError> {
+    match today_grants(origin, token, org_headers, today).await {
+        Ok(values) => Ok((values, None)),
+        Err(error) if error.status_code == 401 => Err(error),
+        Err(error) => Ok((Vec::new(), Some(error.message))),
+    }
+}
+
+async fn today_grants(
+    origin: &str,
+    token: &str,
+    org_headers: &[(String, String)],
+    today: &str,
+) -> Result<Vec<Value>, GatewayError> {
+    Ok(daily_bills(origin, token, org_headers, today)
+        .await?
+        .iter()
+        .filter_map(|item| daily_grant(item, today))
+        .collect())
+}
+
+fn sum_points(grants: &[Value]) -> i64 {
+    grants
+        .iter()
+        .filter_map(|grant| to_int(grant.get("points")))
+        .fold(0i64, i64::saturating_add)
+}
+
+/// 签到/领取请求的控制面请求头（桌面客户端身份 + 组织码 + 语言）
+fn checkin_headers(org_headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut headers = desktop_client_headers();
+    headers.extend(org_headers.iter().cloned());
+    headers.push(("X-Raccoon-Language".to_string(), "zh".to_string()));
+    headers
+}
+
+/// 发一次不判业务码的控制面请求，并在业务码 200901 时确认 IAM 迁移后重试一次
+/// （对齐上游 `raw_with_iam`）。
+async fn send_control(
+    origin: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    extra_headers: &[(String, String)],
+    body: Option<&Value>,
+    timeout_ms: u64,
+) -> Result<ApiResponse, GatewayError> {
+    let url = format!("{origin}{path}");
+    let mut headers: Vec<(String, String)> = vec![(
+        "Authorization".to_string(),
+        format!("Bearer {}", super::jwt::strip_bearer(token)),
+    )];
+    headers.extend(extra_headers.iter().cloned());
+    let request = || async {
+        send_raw(method, &url, body, &headers, None, Some(timeout_ms))
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    GatewayError::with_status(504, "小浣熊请求超时")
+                } else {
+                    GatewayError::with_status(502, format!("小浣熊请求失败: {error}"))
+                }
+            })
     };
-    let settings = match request_json_ex(
-        &origin,
+    let mut response = request().await?;
+    if !token.is_empty()
+        && response
+            .payload
+            .as_ref()
+            .and_then(super::upstream_errors::business_code)
+            == Some(200_901)
+    {
+        super::iam::confirm(token).await?;
+        response = request().await?;
+    }
+    Ok(response)
+}
+
+fn response_code(reply: &ApiResponse) -> Option<i64> {
+    reply
+        .payload
+        .as_ref()
+        .and_then(super::upstream_errors::business_code)
+}
+
+fn is_auth_reply(reply: &ApiResponse) -> bool {
+    let payload = reply.payload.as_ref().unwrap_or(&Value::Null);
+    reply.status == 401 || super::upstream_errors::token_expired(payload)
+}
+
+fn auth_error_of(reply: &ApiResponse) -> GatewayError {
+    let payload = reply.payload.clone().unwrap_or(Value::Null);
+    GatewayError::with_status(401, super::upstream_errors::message(&payload))
+        .with_optional_code(super::upstream_errors::business_code(&payload))
+}
+
+/// 解包 `{code: 0, data}` 信封（对齐上游 `network::data(..., require_code=true)`）。
+fn envelope_data(reply: &ApiResponse) -> Result<Value, String> {
+    let payload = reply.payload.clone().unwrap_or(Value::Null);
+    let failed = !(200..300).contains(&reply.status)
+        || super::upstream_errors::business_code(&payload) != Some(0)
+        || payload.get("error").is_some_and(|value| !value.is_null());
+    if failed {
+        return Err(super::upstream_errors::message(&payload));
+    }
+    let data = payload.get("data").cloned().unwrap_or(Value::Null);
+    Ok(if data.is_object() { data } else { payload })
+}
+
+/// 预检：本地账单 → 条款 → setting_info → 新版领取凭证；旧版直接走触发链路。
+async fn preflight_daily(
+    origin: &str,
+    credentials: &credentials::RaccoonCredentials,
+    org_headers: &[(String, String)],
+    account_id: &str,
+    today: &str,
+) -> Result<Preflight, GatewayError> {
+    match today_grants(origin, &credentials.token, org_headers, today).await {
+        Ok(rows) => {
+            let points = sum_points(&rows);
+            if points > 0 {
+                let report = build_report(
+                    "done",
+                    points,
+                    true,
+                    format!("今日积分 +{points}"),
+                    rows,
+                    &Value::Null,
+                    None,
+                );
+                return Ok(Preflight::Done(report));
+            }
+        }
+        Err(error) if error.status_code == 401 => return Err(error),
+        Err(_) => {
+            // 账单接口失败不阻断预检，后面的核对会给出 grantsError
+        }
+    }
+
+    super::iam::ensure_work_agreement(&credentials.token).await?;
+
+    let settings = request_json_ex(
+        origin,
         "GET",
-        settings_path,
+        settings_path(&credentials.org_code),
         &credentials.token,
-        &settings_headers,
+        &checkin_headers(org_headers),
         REQUEST_TIMEOUT_MS,
+    )
+    .await?;
+
+    let daily_claim = settings.get("daily_point_claim").cloned().unwrap_or(Value::Null);
+    if daily_claim.get("enabled").and_then(Value::as_bool) == Some(true) {
+        let status = daily_claim
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if status != "claimable" {
+            let (grants, grants_error) =
+                bills_after(origin, &credentials.token, org_headers, today).await?;
+            let points = sum_points(&grants);
+            if points > 0 {
+                let report = build_report(
+                    "done",
+                    points,
+                    true,
+                    format!("今日积分 +{points}"),
+                    grants,
+                    &settings,
+                    grants_error,
+                );
+                return Ok(Preflight::Done(report));
+            }
+            if status == "claimed" {
+                let report = build_report(
+                    "done",
+                    0,
+                    true,
+                    "今日每日积分已领取".to_string(),
+                    grants,
+                    &settings,
+                    grants_error,
+                );
+                return Ok(Preflight::Done(report));
+            }
+            let message = if status.is_empty() {
+                "今日当前不可领取每日积分".to_string()
+            } else {
+                format!("今日当前不可领取每日积分（状态：{status}）")
+            };
+            let report = build_report("inactive", 0, false, message, grants, &settings, grants_error);
+            return Ok(Preflight::Done(report));
+        }
+
+        if unconfirmed_active(account_id, today, logging::now_ms()) {
+            let report = build_report(
+                "inactive",
+                0,
+                false,
+                "上次每日积分领取结果仍在确认中，请稍后重新查询（未重复提交）".to_string(),
+                Vec::new(),
+                &settings,
+                None,
+            );
+            return Ok(Preflight::Done(report));
+        }
+
+        let prep_reply = send_control(
+            origin,
+            "POST",
+            "/api/web/points/v2/daily-claim/prepare",
+            &credentials.token,
+            &checkin_headers(org_headers),
+            Some(&json!({})),
+            20_000,
+        )
+        .await?;
+        if is_auth_reply(&prep_reply) {
+            return Err(auth_error_of(&prep_reply));
+        }
+        if response_code(&prep_reply) == Some(1_000_204) {
+            let (grants, grants_error) =
+                bills_after(origin, &credentials.token, org_headers, today).await?;
+            let points = sum_points(&grants);
+            let message = if points > 0 {
+                format!("今日积分 +{points}")
+            } else {
+                "今日每日积分已领取".to_string()
+            };
+            let report = build_report(
+                "done",
+                points,
+                true,
+                message,
+                grants,
+                &settings,
+                grants_error,
+            );
+            return Ok(Preflight::Done(report));
+        }
+        let prep_data = match envelope_data(&prep_reply) {
+            Ok(data) => data,
+            Err(message) => {
+                let report = build_report(
+                    "failed",
+                    0,
+                    false,
+                    format!("获取每日积分领取凭证失败：{message}"),
+                    Vec::new(),
+                    &settings,
+                    None,
+                );
+                return Ok(Preflight::Done(report));
+            }
+        };
+        let claim_token = prep_data
+            .get("claim_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if claim_token.is_empty() {
+            let report = build_report(
+                "failed",
+                0,
+                false,
+                "小浣熊未返回有效的每日积分领取凭证".to_string(),
+                Vec::new(),
+                &settings,
+                None,
+            );
+            return Ok(Preflight::Done(report));
+        }
+        let expected_points = to_int(prep_data.get("points"))
+            .or_else(|| to_int(daily_claim.get("points")))
+            .filter(|points| *points > 0);
+        return Ok(Preflight::Ready {
+            claim_token,
+            expected_points,
+            settings,
+        });
+    }
+
+    // 兼容未切换新版弹窗领取的账号（沿用 setting_info 触发 + 账单核对）
+    let (grants, grants_error) =
+        bills_after(origin, &credentials.token, org_headers, today).await?;
+    let points = sum_points(&grants);
+    let (outcome, message) = if points > 0 {
+        ("claimed", format!("今日积分 +{points}"))
+    } else if grants_error.is_some() {
+        ("failed", "未能核对今日入账".to_string())
+    } else {
+        ("inactive", "今日未见积分入账，尚未确认领取".to_string())
+    };
+    let report = build_report(
+        outcome,
+        points,
+        false,
+        message,
+        grants,
+        &settings,
+        grants_error,
+    );
+    Ok(Preflight::Done(report))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_daily_claim(
+    origin: &str,
+    credentials: &credentials::RaccoonCredentials,
+    org_headers: &[(String, String)],
+    account_id: &str,
+    today: &str,
+    claim_token: &str,
+    captcha_param: &str,
+    settings: &Value,
+) -> Result<ClaimSubmit, GatewayError> {
+    let body = json!({
+        "claim_token": claim_token,
+        "captcha_param": captcha_param
+    });
+    let reply = match send_control(
+        origin,
+        "POST",
+        "/api/web/points/v2/daily-claim",
+        &credentials.token,
+        &checkin_headers(org_headers),
+        Some(&body),
+        20_000,
     )
     .await
     {
-        Ok(data) => {
-            // 发放通知原样透出（结构与上游一致，界面不深入解析）
-            json!({
-                "popups": data.get("point_grant_popups").cloned().unwrap_or(Value::Null),
-                "toast": data.get("point_grant_toast").cloned().unwrap_or(Value::Null),
-            })
+        Ok(reply) => reply,
+        Err(_) => {
+            let (grants, grants_error) =
+                bills_after(origin, &credentials.token, org_headers, today).await?;
+            let points = sum_points(&grants);
+            if points > 0 {
+                set_unconfirmed(account_id, today, false, logging::now_ms());
+                let report = build_report(
+                    "claimed",
+                    points,
+                    false,
+                    format!("今日积分 +{points}"),
+                    grants,
+                    settings,
+                    grants_error,
+                );
+                return Ok(ClaimSubmit::Done(report));
+            }
+            set_unconfirmed(account_id, today, true, logging::now_ms());
+            let report = build_report(
+                "inactive",
+                0,
+                false,
+                "每日积分领取请求未取得确认结果，请稍后重新查询确认（未重复提交）".to_string(),
+                grants,
+                settings,
+                grants_error,
+            );
+            return Ok(ClaimSubmit::Done(report));
         }
-        Err(error) => return Err(error),
     };
 
-    // ② 账单核对今日入账（慢接口独立超时；失败降级为 grantsError）。
-    // 「今天」按**北京时间**（上游自然日即 UTC+8 零点，见 `core::beijing`），
-    // 不跟机器时区：海外 / 容器部署下跟本地时区走会把 16 小时的账单认成昨天，
-    // 让「今日积分 +N」与「今天已领过」的判定整体错位（issue #138）。
-    let (grants, grants_error) = if already_completed {
-        (previous.unwrap_or_default(), None)
-    } else {
-        match daily_bills(&origin, &credentials.token, &org_headers, &today).await {
-            Ok(items) => (
-                items
-                    .iter()
-                    .filter_map(|item| daily_grant(item, &today))
-                    .collect::<Vec<_>>(),
+    if is_auth_reply(&reply) {
+        return Err(auth_error_of(&reply));
+    }
+    let payload = reply.payload.clone().unwrap_or(Value::Null);
+    let code = super::upstream_errors::business_code(&payload);
+    if (200..300).contains(&reply.status) && code == Some(0) {
+        let data = payload
+            .get("data")
+            .filter(|value| value.is_object())
+            .unwrap_or(&payload);
+        let status = data.get("status").and_then(Value::as_str).unwrap_or("");
+        let granted = to_int(data.get("granted_points")).filter(|points| *points > 0);
+        if status == "claimed" {
+            if let Some(points) = granted {
+                set_unconfirmed(account_id, today, false, logging::now_ms());
+                let report = build_report(
+                    "claimed",
+                    points,
+                    false,
+                    format!("今日积分 +{points}"),
+                    Vec::new(),
+                    settings,
+                    None,
+                );
+                return Ok(ClaimSubmit::Done(report));
+            }
+        }
+        // 响应结构不完整时回查账单，不凭空谎报成功
+        let (grants, grants_error) =
+            bills_after(origin, &credentials.token, org_headers, today).await?;
+        let points = sum_points(&grants);
+        if points > 0 {
+            set_unconfirmed(account_id, today, false, logging::now_ms());
+            let report = build_report(
+                "claimed",
+                points,
+                false,
+                format!("今日积分 +{points}"),
+                grants,
+                settings,
+                grants_error,
+            );
+            return Ok(ClaimSubmit::Done(report));
+        }
+        set_unconfirmed(account_id, today, true, logging::now_ms());
+        let report = build_report(
+            "inactive",
+            0,
+            false,
+            "每日积分领取结果未确认，请稍后重新查询确认".to_string(),
+            grants,
+            settings,
+            grants_error,
+        );
+        return Ok(ClaimSubmit::Done(report));
+    }
+
+    match code {
+        Some(1_000_204) => {
+            set_unconfirmed(account_id, today, false, logging::now_ms());
+            let (grants, grants_error) =
+                bills_after(origin, &credentials.token, org_headers, today).await?;
+            let points = sum_points(&grants);
+            let message = if points > 0 {
+                format!("今日积分 +{points}")
+            } else {
+                "今日每日积分已领取".to_string()
+            };
+            let report = build_report(
+                "done",
+                points,
+                true,
+                message,
+                grants,
+                settings,
+                grants_error,
+            );
+            Ok(ClaimSubmit::Done(report))
+        }
+        Some(1_000_201) => Ok(ClaimSubmit::CaptchaRetry),
+        Some(1_000_202) => {
+            let report = build_report(
+                "captcha",
+                0,
+                false,
+                "小浣熊验证服务暂不可用，请稍后重试".to_string(),
+                Vec::new(),
+                settings,
                 None,
-            ),
-            Err(error) if error.status_code == 401 => return Err(error),
-            Err(error) => (Vec::new(), Some(error.message)),
+            );
+            Ok(ClaimSubmit::Done(report))
         }
-    };
-
-    let granted_today = grants
-        .iter()
-        .map(|item| to_int(item.get("points")).unwrap_or(0))
-        .sum::<i64>();
-    let mut msg_parts: Vec<String> = Vec::new();
-    if granted_today > 0 {
-        msg_parts.push(format!("今日积分 +{granted_today}"));
-    } else if grants_error.is_some() {
-        // 账单核对失败拿不到权威结果，不谎报成功
-        msg_parts.push("未能核对今日入账".to_string());
-    } else {
-        msg_parts.push("今日未见积分入账，尚未确认领取".to_string());
+        Some(1_000_203 | 1_000_207) => {
+            let report = build_report(
+                "captcha",
+                0,
+                false,
+                "本次领取凭证已失效，请重新签到".to_string(),
+                Vec::new(),
+                settings,
+                None,
+            );
+            Ok(ClaimSubmit::Done(report))
+        }
+        Some(1_000_205) => {
+            let (grants, grants_error) =
+                bills_after(origin, &credentials.token, org_headers, today).await?;
+            let points = sum_points(&grants);
+            if points > 0 {
+                set_unconfirmed(account_id, today, false, logging::now_ms());
+                let report = build_report(
+                    "claimed",
+                    points,
+                    false,
+                    format!("今日积分 +{points}"),
+                    grants,
+                    settings,
+                    grants_error,
+                );
+                return Ok(ClaimSubmit::Done(report));
+            }
+            set_unconfirmed(account_id, today, true, logging::now_ms());
+            let report = build_report(
+                "inactive",
+                0,
+                false,
+                "每日积分领取处理中，请稍后重新查询确认".to_string(),
+                grants,
+                settings,
+                grants_error,
+            );
+            Ok(ClaimSubmit::Done(report))
+        }
+        _ => {
+            let message = super::upstream_errors::message(&payload);
+            let report = build_report(
+                "failed",
+                0,
+                false,
+                format!("每日积分领取失败：{message}"),
+                Vec::new(),
+                settings,
+                None,
+            );
+            Ok(ClaimSubmit::Done(report))
+        }
     }
-    if let Some(error) = grants_error.as_deref() {
-        msg_parts.push(format!("账单核对失败：{error}"));
-    }
-
-    Ok(json!({
-        "success": granted_today > 0,
-        "alreadyCompleted": already_completed,
-        "msg": msg_parts.join("；"),
-        "grantsToday": grants,
-        "settings": settings,
-        "grantsError": grants_error.map(Value::String).unwrap_or(Value::Null),
-    }))
 }

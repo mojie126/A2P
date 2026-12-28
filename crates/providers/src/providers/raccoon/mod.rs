@@ -23,6 +23,7 @@ pub mod oauth;
 pub mod onboarding;
 mod reasoning;
 mod upstream_errors;
+mod verification;
 
 use agent2api_provider_protocol as proto;
 use agent2api_provider_sdk::{ChatPlan, PluginCtx, Provider, ProviderMeta, SendFuture};
@@ -100,7 +101,7 @@ impl Provider for RaccoonProvider {
                 ..Default::default()
             })
             .with_checkin(proto::CheckinInfo {
-                description: Some("桌面端每日积分链路".to_string()),
+                description: Some("每日积分领取：支持新版人机验证领取，并在账单核对到账".to_string()),
                 modes: vec![proto::CheckinMode::Checkin],
                 onboarding: true,
                 ..Default::default()
@@ -308,17 +309,32 @@ impl Provider for RaccoonProvider {
         })
     }
 
-    /// 每日签到：`setting_info` 触发发放 + 账单核对今日入账。
+    /// 每日签到：新版人机验证领取优先，旧版直接走 `setting_info` 触发 + 账单核对。
     fn checkin<'a>(
         &'a self,
         ctx: &'a PluginCtx,
         account: &'a str,
     ) -> SendFuture<'a, proto::CheckinReport> {
         Box::pin(async move {
-            let claim = balance::claim_daily_grant(ctx, account)
+            let claim = balance::claim_daily(ctx, account, false)
                 .await
                 .map_err(GatewayError::into_control_message)?;
             Ok(checkin_report_of(&claim))
+        })
+    }
+
+    /// 手动签到（面板点击或批量）允许等待管理界面完成人机验证。
+    fn checkin_with_options<'a>(
+        &'a self,
+        ctx: &'a PluginCtx,
+        account: &'a str,
+        manual: bool,
+    ) -> SendFuture<'a, agent2api_provider_sdk::CheckinResult> {
+        Box::pin(async move {
+            let claim = balance::claim_daily(ctx, account, manual)
+                .await
+                .map_err(GatewayError::into_control_message)?;
+            Ok(checkin_report_of(&claim).into())
         })
     }
 
@@ -429,13 +445,22 @@ impl Provider for RaccoonProvider {
     fn admin_action<'a>(
         &'a self,
         _ctx: &'a PluginCtx,
-        _account: &'a str,
+        account: &'a str,
         action: &'a str,
-        _payload: &'a Value,
+        payload: &'a Value,
     ) -> SendFuture<'a, Value> {
         Box::pin(async move {
             match action {
                 "auth.methods" => Ok(login::methods()),
+                "claim.verification.capabilities" => Ok(verification::capabilities()),
+                "claim.verification.poll" => {
+                    verification::bound(payload, account)?;
+                    verification::poll(payload)
+                }
+                "claim.verification.complete" => {
+                    verification::bound(payload, account)?;
+                    verification::complete(payload)
+                }
                 other => Err(agent2api_provider_sdk::unsupported(format!(
                     "小浣熊不支持管理动作「{other}」"
                 ))),
@@ -639,25 +664,38 @@ fn checkin_report_of(claim: &Value) -> proto::CheckinReport {
         .filter(|text| !text.is_empty())
         .map(str::to_string);
     let credit = claim
-        .get("grantsToday")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("points").and_then(Value::as_i64))
-                .sum::<i64>()
-        })
-        .filter(|points| *points > 0)
-        .map(|points| format!("{points} 积分"));
+        .get("credit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            claim
+                .get("grantsToday")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("points").and_then(Value::as_i64))
+                        .sum::<i64>()
+                })
+                .filter(|points| *points > 0)
+                .map(|points| format!("{points} 积分"))
+        });
     let text = message.clone().unwrap_or_default();
-    let outcome = if claim.get("alreadyCompleted").and_then(Value::as_bool) == Some(true) {
-        proto::CheckinOutcome::Done
-    } else if success {
-        proto::CheckinOutcome::Claimed
-    } else if text.contains("未见") || text.contains("未能核对") {
-        proto::CheckinOutcome::Inactive
-    } else {
-        proto::CheckinOutcome::Failed
+    let outcome = match claim.get("outcome").and_then(Value::as_str) {
+        Some("claimed") => proto::CheckinOutcome::Claimed,
+        Some("done") => proto::CheckinOutcome::Done,
+        Some("ineligible") => proto::CheckinOutcome::Ineligible,
+        Some("inactive") => proto::CheckinOutcome::Inactive,
+        Some("captcha") => proto::CheckinOutcome::Captcha,
+        Some("failed") => proto::CheckinOutcome::Failed,
+        _ if claim.get("alreadyCompleted").and_then(Value::as_bool) == Some(true) => {
+            proto::CheckinOutcome::Done
+        }
+        _ if success => proto::CheckinOutcome::Claimed,
+        _ if text.contains("未见") || text.contains("未能核对") => proto::CheckinOutcome::Inactive,
+        _ => proto::CheckinOutcome::Failed,
     };
     proto::CheckinReport {
         outcome,
@@ -958,5 +996,35 @@ mod login_tests {
         }
         login::cancel(&start.flow);
         assert!(matches!(login::poll(&start.flow), proto::LoginPoll::Failed { .. }));
+    }
+}
+
+#[cfg(test)]
+mod checkin_report_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_outcome_and_credit_are_mapped() {
+        let claimed = checkin_report_of(&json!({
+            "outcome": "claimed",
+            "credit": "30 积分",
+            "msg": "今日积分 +30"
+        }));
+        assert!(matches!(claimed.outcome, proto::CheckinOutcome::Claimed));
+        assert_eq!(claimed.credit.as_deref(), Some("30 积分"));
+
+        let captcha = checkin_report_of(&json!({
+            "outcome": "captcha",
+            "msg": "需要人机验证"
+        }));
+        assert!(matches!(captcha.outcome, proto::CheckinOutcome::Captcha));
+
+        let done = checkin_report_of(&json!({
+            "outcome": "done",
+            "alreadyCompleted": true,
+            "grantsToday": [{ "points": 12 }]
+        }));
+        assert!(matches!(done.outcome, proto::CheckinOutcome::Done));
+        assert_eq!(done.credit.as_deref(), Some("12 积分"));
     }
 }
