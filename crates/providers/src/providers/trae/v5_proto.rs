@@ -32,10 +32,18 @@ const V5_CLIENT_VERSION_CODE: &str = "20261222";
 
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
 
+/// 普通档 `chat_v3` 等上下文约 100k、服务端在 0.9 比例（约 90k）触发历史压缩，
+/// 而 v5 请求每次以空 `history_id_list` 新建会话，触发压缩会返回 4026，
+/// 因此普通档按紧凑预算裁剪，Max 档放宽到 180k。
 const INPUT_TOKEN_BUDGET: usize = 180_000;
+const INPUT_TOKEN_BUDGET_COMPACT: usize = 70_000;
 
-pub(crate) fn input_token_budget() -> usize {
-    INPUT_TOKEN_BUDGET
+pub(crate) fn input_token_budget(max_mode: bool) -> usize {
+    if max_mode {
+        INPUT_TOKEN_BUDGET
+    } else {
+        INPUT_TOKEN_BUDGET_COMPACT
+    }
 }
 
 pub(crate) fn template_json() -> &'static str {

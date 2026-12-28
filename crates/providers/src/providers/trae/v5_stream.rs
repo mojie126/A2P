@@ -62,6 +62,18 @@ pub(crate) fn resolve_v5_model(route: &Route) -> &str {
     }
 }
 
+/// 目录里的 Max 档路由：`-max` 合成路由带 `max_window`，
+/// 兼容上游原生 `__max` 模型名与历史 `-solo-max` 后缀。
+fn is_max_route(route: &Route) -> bool {
+    route.max_window.is_some()
+        || route
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|name| name.ends_with("__max"))
+        || route.config_name.trim().to_ascii_lowercase().ends_with("-max")
+}
+
 fn v5_reasoning_level(asked: Option<&str>, route: &Route) -> &'static str {
     let resolved = asked
         .and_then(|value| route.reasoning_effort(value))
@@ -122,13 +134,14 @@ pub(crate) fn build_v5_request(
         })
         .collect();
 
+    let max_mode = is_max_route(route);
     let sees = true;
     let fitted = v5_tools::fit_v5(
         prepared.messages(),
         sees,
         uploaded_images,
         &offered,
-        v5_proto::input_token_budget(),
+        v5_proto::input_token_budget(max_mode),
         "[Earlier messages were omitted.]",
         "[The start of this message was omitted.]\n",
     );
@@ -162,6 +175,7 @@ pub(crate) fn build_v5_request(
     if let Some(agent) = body.pointer_mut("/run_context/agent").and_then(Value::as_object_mut) {
         agent.insert("model_name".to_string(), json!(cfg));
         agent.insert("config_name".to_string(), json!(cfg));
+        agent.insert("mode_type".to_string(), json!(if max_mode { 2 } else { 0 }));
         if !fn_name.is_empty() {
             agent.insert("agent_type".to_string(), json!(fn_name));
             agent.insert("agent_id".to_string(), json!(fn_name));
@@ -985,4 +999,25 @@ impl V5Opener {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn max_routes_get_max_mode_and_larger_budget() {
+        let mut max_route = Route::fallback("deepseek-v4.1-flash-1214", "solo_agent");
+        max_route.max_window = Some(1_000_000);
+        assert!(is_max_route(&max_route));
+        assert_eq!(v5_proto::input_token_budget(is_max_route(&max_route)), 180_000);
+
+        let normal = Route::fallback("deepseek-v4.1-flash-1214", "chat_v3");
+        assert!(!is_max_route(&normal));
+        assert_eq!(v5_proto::input_token_budget(is_max_route(&normal)), 70_000);
+
+        let legacy_name = Route {
+            model_name: Some("glm-5.3-flash__max".to_string()),
+            ..Route::fallback("glm-5.3-flash", "solo_agent")
+        };
+        assert!(is_max_route(&legacy_name));
+    }
+}
