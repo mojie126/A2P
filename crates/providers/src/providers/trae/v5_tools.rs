@@ -746,3 +746,121 @@ pub(crate) fn tool_rule_text(offered: &[OfferedTool]) -> String {
         "\n\n[Tool use in this session]\nThe tools of this session are loaded on demand: to use any tool you call ToolSearch first and then DeferExecuteTool, in exactly this form:\n1. ToolSearch({{\"tool_names\":[\"<ToolName>\"]}})\n2. DeferExecuteTool({{\"toolName\":\"<ToolName>\",\"params\":{{<arguments of the tool>}}}})\nExample: for the tool named {name}, call ToolSearch({{\"tool_names\":[\"{name}\"]}}) and then DeferExecuteTool({{\"toolName\":\"{name}\",\"params\":{params}}}).\nEvery tool call goes through ToolSearch first and then DeferExecuteTool, even when the conversation above shows earlier tool calls in another form. Never write a tool call as plain text, and never end your turn with only a description of what you intend to do. If the task needs a tool, finish this turn with the DeferExecuteTool call."
     )
 }
+
+// ─── 文本形式工具调用恢复（DeepSeek 原生格式）────────────────
+//
+// 上游 DeepSeek 系模型偶尔把工具调用写成正文 XML，而不是走 `tool_call_delta`
+// 结构化事件，正文经 `output_text_delta` 逐字透传，客户端因此认不出调用，
+// 这里对齐网关 `upstream/native_tools.rs` 的识别口径，把 `<｜｜DSML｜｜ calls>` 块解析成
+// (工具名, 参数 JSON)，供 `v5_stream` 在结束帧前恢复成标准 tool_calls，
+// 与网关那份的差别是不按声明工具白名单过滤，Trae 的 ToolSearch/DeferExecuteTool
+// 伪工具也要能被解析出来
+
+const NATIVE_OPEN: &str = "<｜｜DSML｜｜ calls>";
+const NATIVE_CLOSE: &str = "</｜｜DSML｜｜ calls>";
+const NATIVE_INVOKE: &str = "<｜｜DSML｜｜ invoke ";
+const NATIVE_INVOKE_END: &str = "</｜｜DSML｜｜ invoke>";
+const NATIVE_PARAM: &str = "<｜｜DSML｜｜ parameter ";
+const NATIVE_PARAM_END: &str = "</｜｜DSML｜｜ parameter>";
+
+/// 这段尾巴有多少字节可能属于尚未收全的 `NATIVE_OPEN` 前缀
+/// （用于 holdback：暂留这段不发，一旦确认不是标记就补发）
+pub(crate) fn native_hold_len(tail: &str) -> usize {
+    partial_suffix(tail, NATIVE_OPEN)
+}
+
+/// 文本里是否已出现完整的调用块开头（用于流式拦截判定）
+pub(crate) fn has_native_open(text: &str) -> bool {
+    text.contains(NATIVE_OPEN)
+}
+
+fn partial_suffix(text: &str, needle: &str) -> usize {
+    (1..needle.len().min(text.len() + 1))
+        .rev()
+        .find(|length| {
+            text.is_char_boundary(text.len() - length)
+                && needle.is_char_boundary(*length)
+                && text.ends_with(&needle[..*length])
+        })
+        .unwrap_or(0)
+}
+
+fn native_attributes(tag: &str) -> Option<serde_json::Map<String, Value>> {
+    let mut rest = tag.trim();
+    let mut out = serde_json::Map::new();
+    while !rest.is_empty() {
+        let split = rest.find('=')?;
+        let key = rest[..split].trim();
+        if key.is_empty() || out.contains_key(key) {
+            return None;
+        }
+        rest = rest[split + 1..].trim_start().strip_prefix('"')?;
+        let end = rest.find('"')?;
+        out.insert(key.to_string(), json!(&rest[..end]));
+        rest = rest[end + 1..].trim_start();
+    }
+    Some(out)
+}
+
+fn native_parse_block(mut source: &str) -> Option<Vec<(String, String)>> {
+    let mut calls = Vec::new();
+    while !source.trim().is_empty() {
+        source = source.trim_start().strip_prefix(NATIVE_INVOKE)?;
+        let end = source.find('>')?;
+        let attrs = native_attributes(&source[..end])?;
+        let name = attrs.get("name")?.as_str()?;
+        if attrs.len() != 1 || name.is_empty() {
+            return None;
+        }
+        source = &source[end + 1..];
+        let invoke_end = source.find(NATIVE_INVOKE_END)?;
+        let mut params = &source[..invoke_end];
+        let mut arguments = serde_json::Map::new();
+        while !params.trim().is_empty() {
+            params = params.trim_start().strip_prefix(NATIVE_PARAM)?;
+            let head_end = params.find('>')?;
+            let attrs = native_attributes(&params[..head_end])?;
+            let key = attrs.get("name")?.as_str()?;
+            if key.is_empty()
+                || arguments.contains_key(key)
+                || attrs.keys().any(|key| key != "name" && key != "string")
+            {
+                return None;
+            }
+            params = &params[head_end + 1..];
+            let value_end = params.find(NATIVE_PARAM_END)?;
+            let raw = &params[..value_end];
+            let value = match attrs.get("string").and_then(Value::as_str) {
+                Some("true") => json!(raw),
+                Some("false") | None => serde_json::from_str(raw.trim()).ok()?,
+                _ => return None,
+            };
+            arguments.insert(key.to_string(), value);
+            params = &params[value_end + NATIVE_PARAM_END.len()..];
+        }
+        calls.push((name.to_string(), serde_json::to_string(&arguments).ok()?));
+        source = &source[invoke_end + NATIVE_INVOKE_END.len()..];
+    }
+    (!calls.is_empty()).then_some(calls)
+}
+
+/// 从完整文本里提取所有工具调用，返回 (去掉调用块后的可见文本, 调用列表)
+///
+/// 出现未闭合的调用块或半截开头时返回 None（调用方保留原文，不误吞）
+pub(crate) fn recover_native_calls(source: &str) -> Option<(String, Vec<(String, String)>)> {
+    let mut rest = source;
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    while let Some(start) = rest.find(NATIVE_OPEN) {
+        text.push_str(&rest[..start]);
+        let inner = &rest[start + NATIVE_OPEN.len()..];
+        let end = inner.find(NATIVE_CLOSE)?;
+        calls.extend(native_parse_block(&inner[..end])?);
+        rest = &inner[end + NATIVE_CLOSE.len()..];
+    }
+    if partial_suffix(rest, NATIVE_OPEN) > 0 {
+        return None;
+    }
+    text.push_str(rest);
+    Some((text, calls))
+}
