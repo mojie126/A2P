@@ -343,13 +343,11 @@ impl TextToolParser {
                     }
                     break;
                 }
-                DsmlTagMatch::Matched {
-                    len,
-                    closing,
-                    kind,
-                    attrs,
-                } => {
-                    if !closing && kind == "invoke" {
+                // 合法闭合 invoke 不带属性；模型退化时会把开启标签写成带 name 属性的
+                // “闭合形态”，这里不区分 closing，只要带 name 就按 invoke 开启标签还原，
+                // 避免其后 parameter 正文漏成可见文本
+                DsmlTagMatch::Matched { len, kind, attrs, .. } => {
+                    if kind == "invoke" {
                         let parsed_attrs = parse_attributes(attrs);
                         let name = attr_value(&parsed_attrs, "name")
                             .map(str::trim)
@@ -752,5 +750,35 @@ mod tests {
             calls[0].arguments["params"]["file_path"],
             "e:\\yysls\\yysls-storage-router\\README.md"
         );
+    }
+
+    #[test]
+    fn recovers_closing_shape_invoke_openers_without_leaking_params() {
+        // 复现会话 8ef0af70 第二轮：模型把每个 invoke 开头都写成带 name 属性的
+        // “闭合形态”，参数块本身完整；修复后应按开启标签还原，正文不泄漏参数
+        let p = "\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c} ";
+        let input = format!(
+            concat!(
+                "</{p}invoke name=\"DeferExecuteTool\">\n",
+                "<{p}parameter name=\"toolName\" string=\"true\">Bash</{p}parameter>\n",
+                "<{p}parameter name=\"params\" string=\"false\">{{\"command\": \"echo one\"}}</{p}parameter>\n",
+                "</{p}invoke>\n",
+                "</{p}invoke name=\"DeferExecuteTool\">\n",
+                "<{p}parameter name=\"toolName\" string=\"true\">Bash</{p}parameter>\n",
+                "<{p}parameter name=\"params\" string=\"false\">{{\"command\": \"echo two\"}}</{p}parameter>\n",
+                "</{p}invoke>\n",
+                "</{p}calls>",
+            ),
+            p = p
+        );
+        let (text, calls, trunc) =
+            run_chunks(&input, &["ToolSearch", "DeferExecuteTool", "Bash"], 0);
+        assert!(!trunc);
+        assert_eq!(text, "", "参数正文不应泄漏为可见文本");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "DeferExecuteTool");
+        assert_eq!(calls[0].arguments["toolName"], "Bash");
+        assert_eq!(calls[0].arguments["params"]["command"], "echo one");
+        assert_eq!(calls[1].arguments["params"]["command"], "echo two");
     }
 }
