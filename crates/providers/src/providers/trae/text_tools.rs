@@ -480,22 +480,42 @@ impl TextToolParser {
                 // 合法闭合 invoke 不带属性；模型退化时会把开启标签写成带 name 属性的
                 // “闭合形态”，这里不区分 closing，只要带 name 就按 invoke 开启标签还原，
                 // 避免其后 parameter 正文漏成可见文本
-                DsmlTagMatch::Matched { len, kind, attrs, .. } => {
+                DsmlTagMatch::Matched { len, closing, kind, attrs, .. } => {
                     if kind == "invoke" {
                         let parsed_attrs = parse_attributes(attrs);
-                        let name = attr_value(&parsed_attrs, "name")
+                        let attr_name = attr_value(&parsed_attrs, "name")
                             .map(str::trim)
                             .unwrap_or("")
                             .to_string();
-                        if !name.is_empty() {
-                            match parse_dsml_invoke_body(&self.buf[len..], &name, end) {
+                        // 真正不带属性的闭合 invoke 直接跳过；否则按开启标签解析参数体
+                        if !closing || !attr_name.is_empty() {
+                            match parse_dsml_invoke_body(&self.buf[len..], &attr_name, end) {
                                 BlockParse::Wait => {
                                     holding_call = true;
                                     break;
                                 }
-                                BlockParse::Ready { call, consumed } => {
-                                    calls.push(call);
-                                    self.buf.drain(..len + consumed);
+                                BlockParse::Ready { mut call, consumed } => {
+                                    // 模型漏写 name 属性时，从参数里的 toolName 还原为 DeferExecuteTool
+                                    if call.name.is_empty() {
+                                        let has_tool_name = call
+                                            .arguments
+                                            .get("toolName")
+                                            .or_else(|| call.arguments.get("tool_name"))
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .is_some_and(|s| !s.is_empty());
+                                        if has_tool_name {
+                                            call.name = "DeferExecuteTool".to_string();
+                                        }
+                                    }
+                                    if !call.name.is_empty() {
+                                        calls.push(call);
+                                        self.buf.drain(..len + consumed);
+                                        self.after_tag = true;
+                                        continue;
+                                    }
+                                    // 无法确定工具名：只跳过标签头，正文按普通文本处理
+                                    self.buf.drain(..len);
                                     self.after_tag = true;
                                     continue;
                                 }
@@ -874,16 +894,23 @@ mod tests {
         );
         let (text, calls, _trunc) =
             run_chunks(&input, &["ToolSearch", "DeferExecuteTool", "Read", "Bash"], 0);
-        // 关键：模型漏掉 calls 外层包裹时也能识别裸 invoke，至少还原前两个完整调用
-        // 且不把 DSML invoke 标记当正文泄漏（后两个调用开头被模型写成闭合形态，属畸形输出）
+        // 修复后：四个 invoke 全部还原（含闭合形态开头与粘连的闭合形态 parameter），
+        // 正文不泄漏任何 DSML 标记
         assert!(!text.contains("invoke name="), "不应把 DSML invoke 标记当正文泄漏");
-        assert!(calls.len() >= 2, "至少还原出前两个 invoke 块");
+        assert_eq!(calls.len(), 4, "四个 invoke 块都应还原");
         assert_eq!(calls[0].name, "DeferExecuteTool");
         assert_eq!(calls[0].arguments["toolName"], "Read");
         assert_eq!(
             calls[0].arguments["params"]["file_path"],
             "e:\\yysls\\yysls-storage-router\\README.md"
         );
+        assert_eq!(
+            calls[1].arguments["params"]["file_path"],
+            "e:\\yysls\\yysls-storage-router\\docs\\DESIGN.md",
+            "粘连的闭合形态 parameter 不应丢掉 params"
+        );
+        assert_eq!(calls[2].arguments["params"]["command"], "ls -la");
+        assert_eq!(calls[3].arguments["params"]["file_path"], "e:\\yysls\\yysls-storage-router\\router.ps1");
     }
 
     #[test]
@@ -945,5 +972,36 @@ mod tests {
         );
         assert_eq!(calls[2].arguments["params"]["limit"], 25);
         assert_eq!(calls[2].arguments["params"]["offset"], 120);
+    }
+
+    #[test]
+    fn recovers_invoke_missing_name_and_glued_parameter() {
+        // 复现会话 9b39624e 的两种退化：
+        // A) invoke 漏写 name 属性，参数里有 toolName → 应还原为 DeferExecuteTool；
+        // B) 参数开启标签被写成闭合形态（粘连），不应丢掉 params 导致空参数调用
+        let p = "\u{ff5c}\u{ff5c}DSML\u{ff5c}\u{ff5c} ";
+        let input = format!(
+            concat!(
+                "<{p}invoke>\n",
+                "<{p}parameter name=\"toolName\" string=\"true\">Grep</{p}parameter>\n",
+                "<{p}parameter name=\"params\" string=\"false\">{{\"pattern\":\"x\"}}</{p}parameter>\n",
+                "</{p}invoke>\n",
+                "<{p}invoke name=\"DeferExecuteTool\">\n",
+                "<{p}parameter name=\"toolName\" string=\"true\">Read</{p}parameter name=\"params\" string=\"false\">{{\"file_path\":\"a.rs\"}}</{p}parameter>\n",
+                "</{p}invoke>",
+            ),
+            p = p
+        );
+        let (text, calls, trunc) =
+            run_chunks(&input, &["ToolSearch", "DeferExecuteTool", "Grep", "Read"], 0);
+        assert!(!trunc);
+        assert_eq!(text.trim(), "", "参数值不应漏成正文");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "DeferExecuteTool");
+        assert_eq!(calls[0].arguments["toolName"], "Grep");
+        assert_eq!(calls[0].arguments["params"]["pattern"], "x");
+        assert_eq!(calls[1].name, "DeferExecuteTool");
+        assert_eq!(calls[1].arguments["toolName"], "Read");
+        assert_eq!(calls[1].arguments["params"]["file_path"], "a.rs");
     }
 }

@@ -231,11 +231,16 @@ pub fn parse_dsml_invoke_body(body: &str, name: &str, end: bool) -> BlockParse {
             }
             DsmlTagMatch::Matched {
                 len,
-                closing: false,
+                closing,
                 kind,
                 attrs,
             } if kind == "parameter" => {
                 let parsed_attrs = parse_attributes(attrs);
+                if closing && !parsed_attrs.iter().any(|(k, _)| k == "name") {
+                    // 真正的闭合标签（无 name 属性），跳过
+                    pos = at + len;
+                    continue;
+                }
                 let param_name = attr_value(&parsed_attrs, "name")
                     .map(str::trim)
                     .unwrap_or("")
@@ -260,9 +265,15 @@ pub fn parse_dsml_invoke_body(body: &str, name: &str, end: bool) -> BlockParse {
                             len: close_len,
                             closing: true,
                             kind: close_kind,
-                            ..
+                            attrs: close_attrs,
                         } if close_kind == "parameter" => {
-                            val_end = Some((p2, p2 + close_len));
+                            // 带 name 属性的“闭合形态”parameter 是模型把开启标签写坏，
+                            // 视为下一个参数的开头，结束当前参数值；无属性才是真正的闭合
+                            if parse_attributes(close_attrs).iter().any(|(k, _)| k == "name") {
+                                val_end = Some((p2, p2));
+                            } else {
+                                val_end = Some((p2, p2 + close_len));
+                            }
                             break;
                         }
                         DsmlTagMatch::Matched {
