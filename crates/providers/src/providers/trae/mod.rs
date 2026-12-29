@@ -76,6 +76,8 @@ pub(crate) mod profile;
 pub(crate) mod refresh;
 pub(crate) mod session;
 pub(crate) mod stream;
+pub(crate) mod text_tools;
+pub(crate) mod text_tools_parse;
 pub(crate) mod usage;
 pub(crate) mod v5_media;
 pub(crate) mod v5_proto;

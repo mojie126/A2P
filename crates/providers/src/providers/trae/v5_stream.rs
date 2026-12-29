@@ -19,10 +19,10 @@ use crate::telemetry::RequestTelemetry;
 
 use super::catalog::Route;
 use super::v5_proto::{self, Prepared};
+use super::text_tools::{TextToolCall, TextToolParser};
 use super::v5_tools::{
-    self, declared_call, extract_search_names, has_native_open, map_v5_finish, merge_v5_args,
-    native_hold_len, recover_native_calls, resolve_declared, tool_rule_text, tool_search_text,
-    OfferedTool, UsageAgg, V5SseDecoder,
+    self, declared_call, extract_search_names, map_v5_finish, merge_v5_args, resolve_declared,
+    tool_rule_text, tool_search_text, OfferedTool, UsageAgg, V5SseDecoder,
 };
 
 /// 输出目标：流式直发客户端的适配器，或非流式收集到内存的收集器。
@@ -37,7 +37,7 @@ pub(crate) trait FrameSink {
 const MAX_ROUNDS: usize = 10;
 const MAX_THOUGHT_RETRIES: usize = 3;
 const MAX_TOOL_REJECT_RETRIES: usize = 2;
-const MAX_NATIVE_SEARCH_RETRIES: usize = 3;
+const MAX_TEXT_SEARCH_ROUNDS: usize = 3;
 const MAX_TOOL_SLOTS: usize = 512;
 const MAX_TOOL_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_REASONING_BUFFER: usize = 8 * 1024 * 1024;
@@ -307,8 +307,10 @@ struct RoundResult {
     tool_order: Vec<String>,
     tool_slots: HashMap<String, ToolDeltaSlot>,
     rejected_tools: Vec<String>,
-    /// 从正文 XML 恢复出的工具调用（DeepSeek 原生格式），已去重合并，见 `consume_round`
-    native_text_calls: Vec<(String, String)>,
+    /// 从正文流中还原出的文本工具调用，见 `text_tools::TextToolParser`
+    text_calls: Vec<TextToolCall>,
+    /// 本轮是否有工具调用块在结束前被截断（未完整收尾）
+    truncated_text_call: bool,
 }
 
 pub(crate) struct V5Runner<'a, S: FrameSink> {
@@ -331,7 +333,7 @@ pub(crate) struct V5Runner<'a, S: FrameSink> {
     usage_agg: UsageAgg,
     think_retries: usize,
     tool_reject_retries: usize,
-    native_search_retries: usize,
+    text_search_retries: usize,
 }
 
 impl<'a, S: FrameSink> V5Runner<'a, S> {
@@ -364,7 +366,7 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
             usage_agg: UsageAgg::default(),
             think_retries: 0,
             tool_reject_retries: 0,
-            native_search_retries: 0,
+            text_search_retries: 0,
         }
     }
 
@@ -486,8 +488,21 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
         let mut tool_slots: HashMap<String, ToolDeltaSlot> = HashMap::new();
         let mut tool_bytes: usize = 0;
         let mut rejected_tools: Vec<String> = Vec::new();
-        let mut text_hold = String::new();
-        let mut native_hit = false;
+        let mut text_calls: Vec<TextToolCall> = Vec::new();
+        let mut text_tools = if self.offered.is_empty() && self.declared.is_empty() {
+            TextToolParser::disabled()
+        } else {
+            let mut allowed = Vec::with_capacity(self.declared.len() + self.offered.len() + 2);
+            allowed.push("ToolSearch".to_string());
+            allowed.push("DeferExecuteTool".to_string());
+            for name in &self.declared {
+                allowed.push(name.clone());
+            }
+            for tool in &self.offered {
+                allowed.push(tool.name.clone());
+            }
+            TextToolParser::new(allowed)
+        };
         let mut last_progress = v5_proto::now_ms();
 
         // 用局部状态处理单帧，避免在闭包里过度借用 self。
@@ -508,8 +523,8 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
                             &mut tool_slots,
                             &mut tool_bytes,
                             &mut rejected_tools,
-                            &mut text_hold,
-                            &mut native_hit,
+                            &mut text_tools,
+                            &mut text_calls,
                             &mut last_progress,
                         )
                         .await?;
@@ -528,8 +543,8 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
                     &mut tool_slots,
                     &mut tool_bytes,
                     &mut rejected_tools,
-                    &mut text_hold,
-                    &mut native_hit,
+                    &mut text_tools,
+                    &mut text_calls,
                     &mut last_progress,
                 )
                 .await?;
@@ -539,7 +554,7 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
             }
         }
 
-        let Some(mut finish) = finish else {
+        let Some(finish) = finish else {
             if !status.is_empty() && !status.eq_ignore_ascii_case("completed") {
                 let safe_status: String = status
                     .chars()
@@ -556,31 +571,26 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
             return Err(err(502, "Trae v5 流在任务完成前中断，回答可能不完整").with_code("trae_missing_terminal"));
         };
 
-        // 正文里出现了调用块：解析成结构化调用，`recover_native_calls` 返回 Some
-        // 即代表完全解析成功，去掉调用块后的正文作为普通内容下发（可能为空），
-        // 同时把调用并入本轮；返回 None（块不完整或 length 截断）则保留原文补发，
-        // 绝不吞掉模型真写的文字
-        let mut native_text_calls = Vec::new();
-        if native_hit {
-            if let Some((leftover, calls)) = recover_native_calls(&text_hold) {
-                if !calls.is_empty() && finish != "length" {
-                    native_text_calls = calls;
-                    if !leftover.trim().is_empty() {
-                        self.said_text = true;
-                        self.emit_frame(json!({ "content": leftover }), None, None).await?;
-                    }
-                    finish = "tool_calls";
-                }
-            }
-        }
-        if native_text_calls.is_empty() && !text_hold.is_empty() {
-            let tail = std::mem::take(&mut text_hold);
-            if !tail.trim().is_empty() {
+        // 收尾：把解析器缓冲里剩余的正文补发，并收集最后的调用与截断标记
+        let tail = text_tools.finish()?;
+        if !tail.text.is_empty() {
+            if !tail.text.trim().is_empty() {
                 self.said_text = true;
             }
-            self.emit_frame(json!({ "content": tail }), None, None).await?;
+            self.emit_frame(json!({ "content": tail.text }), None, None).await?;
         }
-        Ok(RoundResult { finish, usage, tool_order, tool_slots, rejected_tools, native_text_calls })
+        text_calls.extend(tail.calls);
+        let truncated_text_call = text_tools.had_truncated_call();
+
+        Ok(RoundResult {
+            finish,
+            usage,
+            tool_order,
+            tool_slots,
+            rejected_tools,
+            text_calls,
+            truncated_text_call,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -595,8 +605,8 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
         tool_slots: &mut HashMap<String, ToolDeltaSlot>,
         tool_bytes: &mut usize,
         rejected_tools: &mut Vec<String>,
-        text_hold: &mut String,
-        native_hit: &mut bool,
+        text_tools: &mut TextToolParser,
+        text_calls: &mut Vec<TextToolCall>,
         last_progress: &mut i64,
     ) -> Result<(), GatewayError> {
         let data_trimmed = raw_data.trim();
@@ -683,27 +693,21 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
             }
             "output_text_delta" => {
                 if let Some(delta) = parsed.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    text_hold.push_str(delta);
-                    // 整段调用块到达：立即拦截，本轮改走结构化调用路径，正文暂不续发
-                    if has_native_open(text_hold) {
-                        *native_hit = true;
-                        return Ok(());
+                    // 正文可能混入以 DSML/XML 文本形式漏出的工具调用，统一交给
+                    // 状态机截留还原：普通正文实时下发，调用块被吸收，半截标记暂存
+                    let out = text_tools.push(delta)?;
+                    if !out.text.is_empty() {
+                        if !out.text.trim().is_empty() {
+                            self.said_text = true;
+                        }
+                        self.emit_frame(json!({ "content": out.text }), None, None).await?;
                     }
-                    // holdback：暂留可能是半截标记开头的尾部，其余实时下发，
-                    // 避免把调用块的前几个字节当正文漏给客户端
-                    let hold = native_hold_len(text_hold);
-                    let mut cut = text_hold.len().saturating_sub(hold);
-                    while cut > 0 && !text_hold.is_char_boundary(cut) {
-                        cut -= 1;
+                    if !out.calls.is_empty() {
+                        text_calls.extend(out.calls);
+                        self.keepalive().await?;
+                    } else if out.holding_call {
+                        self.keepalive().await?;
                     }
-                    if cut == 0 {
-                        return Ok(());
-                    }
-                    let visible: String = text_hold.drain(..cut).collect();
-                    if !visible.trim().is_empty() {
-                        self.said_text = true;
-                    }
-                    self.emit_frame(json!({ "content": visible }), None, None).await?;
                 }
             }
             "tool_call_delta" => {
@@ -784,80 +788,49 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
                 return Err(self.fail_and_close(e).await);
             }
 
-            // 正文里恢复出的工具调用：没有对应的上游 tool_use，无法用 tool_results
-            // 续轮（上游会以「tool source assistant must be the final message」拒绝），
-            // 因此直接作为本轮最终工具调用收口给客户端，客户端执行后带 tool 结果再来
-            if !round.native_text_calls.is_empty() {
-                let mut out_calls = Vec::new();
-                let mut search_names: Vec<String> = Vec::new();
-                for (name, args_json) in &round.native_text_calls {
-                    if name.trim().is_empty() {
-                        continue;
-                    }
-                    let args = serde_json::from_str::<Value>(args_json).unwrap_or_else(|_| json!({}));
-                    // ToolSearch 是 Trae 工具发现伪工具，绝不能透传给客户端（客户端没有它），
-                    // 收集要搜的工具名，下面把 tool_search_text 作为用户文本喂回上游续轮
-                    if name == "ToolSearch" {
-                        search_names.extend(extract_search_names(&args));
-                        continue;
-                    }
-                    if let Some((final_name, final_args)) = self.emit_params(name, args) {
-                        // 只放行客户端声明或 offered 里的真实工具，其余（未知伪工具）丢弃，
-                        // 对齐结构化路径的 is_real 判定，避免把客户端没有的工具发出去
-                        if self.declared.contains(&final_name)
-                            || self.offered.iter().any(|t| t.name.eq_ignore_ascii_case(&final_name))
-                        {
-                            let id = format!("call_{}", v5_proto::random_hex(8).unwrap_or_default());
-                            out_calls.push((id, final_name, final_args));
-                        }
-                    }
-                }
-                // 正文恢复出的纯 ToolSearch：上游那轮是纯文本（无 tool_use），不能走
-                // tool_results，改用追加用户文本（合法历史）把工具说明喂回继续本轮
-                if out_calls.is_empty()
-                    && !search_names.is_empty()
-                    && self.native_search_retries < MAX_NATIVE_SEARCH_RETRIES
-                {
-                    let text = tool_search_text(&search_names, &self.offered);
-                    if let Some(next) = self.continue_with_user_text(opener, &text).await? {
-                        self.native_search_retries += 1;
-                        reader = next;
-                        continue;
-                    }
-                }
-                if !out_calls.is_empty() {
-                    let final_usage = self.usage_agg.to_usage_value();
-                    if let Some(usage) = final_usage.as_ref() {
-                        self.telemetry.report_usage(usage);
-                    }
-                    return self.finish_stream(out_calls, final_usage, round.finish).await;
-                }
-            }
-
-            let parsed: Vec<(String, String, Value)> = round
+            let native_parsed: Vec<(String, String, Value)> = round
                 .tool_order
                 .iter()
                 .filter_map(|key| round.tool_slots.get(key))
                 .filter(|slot| !slot.name.is_empty())
                 .map(|slot| (slot.id.clone(), slot.name.clone(), merge_v5_args(&slot.pieces)))
                 .collect();
+            let text_parsed: Vec<(String, String, Value)> = round
+                .text_calls
+                .into_iter()
+                .filter(|call| !call.name.is_empty())
+                .map(|call| (String::new(), call.name, call.arguments))
+                .collect();
 
             let is_real = |name: &str| {
                 name == "DeferExecuteTool"
                     || (name != "ToolSearch"
                         && (self.declared.contains(name)
-                            || self.offered.iter().any(|t| t.name.eq_ignore_ascii_case(name))))
+                            || self.offered.iter().any(|t| t.name.eq_ignore_ascii_case(name))
+                            || resolve_declared(&self.offered, name, false).is_some()))
             };
-            let real: Vec<&(String, String, Value)> = parsed.iter().filter(|(_, name, _)| is_real(name)).collect();
-            let searches: Vec<&(String, String, Value)> = parsed.iter().filter(|(_, name, _)| name == "ToolSearch").collect();
+            // 结构化通道优先，正文文本恢复的调用仅在结构化通道为空时补位
+            let mut real: Vec<&(String, String, Value)> =
+                native_parsed.iter().filter(|(_, name, _)| is_real(name)).collect();
+            if real.is_empty() {
+                real.extend(text_parsed.iter().filter(|(_, name, _)| is_real(name)));
+            }
+            let native_searches: Vec<&(String, String, Value)> = native_parsed
+                .iter()
+                .filter(|(_, name, _)| name == "ToolSearch")
+                .collect();
+            let text_searches: Vec<&(String, String, Value)> = text_parsed
+                .iter()
+                .filter(|(_, name, _)| name == "ToolSearch")
+                .collect();
 
-            if round.finish == "tool_calls" && !searches.is_empty() && real.is_empty() {
+            if round.finish == "tool_calls" && !native_searches.is_empty() && real.is_empty() {
                 if self.context_id.is_empty() {
                     let e = err(502, "Trae v5 工具发现阶段缺少会话上下文，无法继续");
                     return Err(self.fail_and_close(e).await);
                 }
-                let mut results = Vec::with_capacity(searches.len());
-                for (cid, _, args) in searches {
+                let mut results = Vec::with_capacity(native_searches.len());
+                for (cid, _, args) in native_searches {
                     let names = extract_search_names(args);
                     let call_id = if cid.is_empty() {
                         format!("call_{}", v5_proto::random_hex(8).unwrap_or_default())
@@ -885,8 +858,76 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
                 continue;
             }
 
-            if round.finish == "tool_calls" && !parsed.is_empty() && real.is_empty() {
+            // 模型把 ToolSearch 以 DSML/XML 文本形式漏进正文流：服务端历史里没有对应
+            // tool_call_id，必须用同一会话上下文的用户续问消息把工具定义直接喂回模型
+            if !text_searches.is_empty() && real.is_empty() {
+                if self.text_search_retries >= MAX_TEXT_SEARCH_ROUNDS {
+                    let e = err(502, "Trae v5 文本工具发现轮次超出上限");
+                    return Err(self.fail_and_close(e).await);
+                }
+                let mut requested_names = Vec::new();
+                for (_, _, args) in text_searches {
+                    for name in extract_search_names(args) {
+                        if !requested_names.iter().any(|existing| existing == &name) {
+                            requested_names.push(name);
+                        }
+                    }
+                }
+                let schemas = tool_search_text(&requested_names, &self.offered);
+                let follow_up = format!(
+                    "[ToolSearch result]\n{schemas}\n\n\
+The requested tool definitions are provided above. Now invoke the required tool directly with DeferExecuteTool({{\"toolName\":\"<ToolName>\",\"params\":{{<arguments of the tool>}}}}). Do not call ToolSearch again for these tools, and do not output raw DSML or XML markup as plain text."
+                );
+                if self.context_id.is_empty() {
+                    let e = err(502, "Trae v5 工具发现阶段缺少会话上下文，无法继续");
+                    return Err(self.fail_and_close(e).await);
+                }
+                match self.continue_with_user_text(opener, &follow_up).await? {
+                    Some(next) => {
+                        self.text_search_retries += 1;
+                        reader = next;
+                        continue;
+                    }
+                    None => {
+                        let e = err(502, "Trae v5 文本工具发现续轮失败");
+                        return Err(self.fail_and_close(e).await);
+                    }
+                }
+            }
+
+            if round.finish == "tool_calls" && !native_parsed.is_empty() && real.is_empty() {
                 let e = err(502, "Trae v5 调用了客户端未声明的工具，已中止本轮");
+                return Err(self.fail_and_close(e).await);
+            }
+
+            // 正文文本里调用了未声明工具：先提醒一次改走 DeferExecuteTool，仍不改正则中止
+            if real.is_empty() && !text_parsed.is_empty() {
+                let undeclared: Vec<String> = text_parsed
+                    .iter()
+                    .map(|(_, name, _)| name.clone())
+                    .filter(|name| name != "ToolSearch" && !is_real(name))
+                    .take(3)
+                    .collect();
+                if !undeclared.is_empty() {
+                    if self.tool_reject_retries < MAX_TOOL_REJECT_RETRIES {
+                        let reminder = format!(
+                            "Your previous turn tried to invoke undeclared tool(s) {} via text markup. Only tools declared in this session are available, and every call must go through ToolSearch and DeferExecuteTool rather than raw DSML/XML text.",
+                            undeclared.join(", ")
+                        );
+                        if let Some(next) = self.continue_with_user_text(opener, &reminder).await? {
+                            self.tool_reject_retries += 1;
+                            reader = next;
+                            continue;
+                        }
+                    }
+                    let e = err(502, "Trae v5 调用了客户端未声明的工具，已中止本轮");
+                    return Err(self.fail_and_close(e).await);
+                }
+            }
+
+            // 正文工具调用在完成前被截断：不提交不完整调用，直接报错由上层处理
+            if real.is_empty() && round.truncated_text_call {
+                let e = err(502, "Trae v5 工具调用在完成前被截断，未提交不完整调用");
                 return Err(self.fail_and_close(e).await);
             }
 
@@ -1144,42 +1185,5 @@ mod tests {
             ..Route::fallback("glm-5.3-flash", "solo_agent")
         };
         assert!(is_max_route(&legacy_name));
-    }
-
-    #[test]
-    fn recover_native_calls_parses_toolsearch_and_defer() {
-        let source = "让我先查工具。\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"ToolSearch\">\n<｜｜DSML｜｜ parameter name=\"tool_names\" string=\"false\">[\"Read\"]</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
-        let (text, calls) = recover_native_calls(source).expect("应能解析完整调用块");
-        assert_eq!(text.trim(), "让我先查工具。");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "ToolSearch");
-        let args: Value = serde_json::from_str(&calls[0].1).unwrap();
-        assert_eq!(args["tool_names"][0], "Read");
-    }
-
-    #[test]
-    fn recover_native_calls_rejects_unterminated() {
-        // 未闭合的调用块：不能误吞，返回 None 由调用方保留原文
-        let source = "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"ToolSearch\">\n<｜｜DSML｜｜ parameter name=\"tool_names\" string=\"false\">[\"Read\"]";
-        assert!(recover_native_calls(source).is_none());
-    }
-
-    #[test]
-    fn recover_native_calls_keeps_surrounding_text() {
-        let source = "开头正文<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"A\"><｜｜DSML｜｜ parameter name=\"x\" string=\"false\">1</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>结尾正文";
-        let (text, calls) = recover_native_calls(source).expect("应能解析");
-        assert_eq!(text, "开头正文结尾正文");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "A");
-    }
-
-    #[test]
-    fn native_hold_len_holds_partial_marker_only() {
-        // 普通中文不应触发 holdback
-        assert_eq!(native_hold_len("普通正文结尾"), 0);
-        // 半截开头要暂留
-        assert!(native_hold_len("正文<｜｜DSML｜") > 0);
-        // 已出现完整 OPEN 时不靠 hold 处理（由调用方整段拦截）
-        assert_eq!(native_hold_len("<｜｜DSML｜｜ calls>"), 0);
     }
 }
