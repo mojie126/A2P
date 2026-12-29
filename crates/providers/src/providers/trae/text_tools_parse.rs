@@ -536,3 +536,195 @@ pub fn could_start_known_tag(tail: &str) -> bool {
     }
     false
 }
+
+// ─── “标签名即工具名”形态的解析辅助 ─────────────────────────────
+//
+// 部分模型会把工具调用写成 `<DeferExecuteTool toolName="Read" params={...}>...</DeferExecuteTool>`
+// 或 `[ToolSearch tool_names=[...]]</ToolSearch>`：标签名即工具名，属性即参数；
+// 以下函数负责定位标签头结束与把属性解析成 JSON 对象
+
+/// 扫描以 `<` 开头的标签头，返回首个在引号与嵌套 `{}` / `[]` 之外的 `>` 下标
+pub fn find_angle_tag_end(s: &str) -> Option<usize> {
+    if !s.starts_with('<') {
+        return None;
+    }
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
+    let mut brace = 0i32;
+    let mut bracket = 0i32;
+    for (idx, b) in s.bytes().enumerate().skip(1) {
+        if let Some(q) = in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_string = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_string = Some(b),
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'>' if brace <= 0 && bracket <= 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 扫描以 `[` 开头的标签头，返回与之配对的 `]` 下标（跳过字符串与嵌套方括号）
+pub fn find_bracket_tag_end(s: &str) -> Option<usize> {
+    if !s.starts_with('[') {
+        return None;
+    }
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
+    let mut depth = 0i32;
+    for (idx, b) in s.bytes().enumerate() {
+        if let Some(q) = in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_string = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_string = Some(b),
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth <= 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 扫描以 `[` 开头的 JSON 数组，返回结束 `]` 之后的字节下标
+fn find_json_bracket_end(s: &str) -> Option<usize> {
+    let start = skip_ws(s, 0);
+    if !s[start..].starts_with('[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (rel, b) in s[start..].bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start + rel + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_tag_value(s: &str) -> (Value, usize) {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return (Value::Null, 0);
+    };
+    match first {
+        b'"' | b'\'' => {
+            let q = first;
+            let mut i = 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let inner = if i > 1 && i <= bytes.len() {
+                &s[1..i - 1]
+            } else {
+                ""
+            };
+            let value = if q == b'"' {
+                serde_json::from_str::<Value>(&s[..i])
+                    .unwrap_or_else(|_| Value::String(inner.to_string()))
+            } else {
+                Value::String(inner.to_string())
+            };
+            (value, i)
+        }
+        b'{' => match find_json_object_end(s) {
+            Some(end) => (
+                serde_json::from_str::<Value>(&s[..end]).unwrap_or(Value::Null),
+                end,
+            ),
+            None => (Value::String(s.to_string()), s.len()),
+        },
+        b'[' => match find_json_bracket_end(s) {
+            Some(end) => (
+                serde_json::from_str::<Value>(&s[..end]).unwrap_or(Value::Null),
+                end,
+            ),
+            None => (Value::String(s.to_string()), s.len()),
+        },
+        _ => {
+            let end = s.find(char::is_whitespace).unwrap_or(s.len());
+            let token = &s[..end];
+            let value = serde_json::from_str::<Value>(token)
+                .unwrap_or_else(|_| Value::String(token.to_string()));
+            (value, end)
+        }
+    }
+}
+
+/// 把“标签名即工具名”形态的属性串（`key="v"` / `key={json}` / `key=[json]`）
+/// 解析成 JSON 对象
+pub fn parse_tag_attrs(raw: &str) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            break;
+        };
+        let key = rest[..eq].trim();
+        let after = rest[eq + 1..].trim_start();
+        if key.is_empty() || key.contains(char::is_whitespace) || after.is_empty() {
+            rest = after;
+            continue;
+        }
+        let (value, consumed) = parse_tag_value(after);
+        out.insert(key.to_string(), value);
+        if consumed == 0 || consumed > after.len() {
+            break;
+        }
+        rest = after[consumed..].trim_start();
+    }
+    out
+}

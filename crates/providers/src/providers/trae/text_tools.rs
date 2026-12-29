@@ -19,10 +19,10 @@ use serde_json::Value;
 use crate::errors::GatewayError;
 
 use super::text_tools_parse::{
-    attr_value, could_start_known_tag, find_json_object_end, find_tool_call_close,
-    parse_attributes, parse_dsml_invoke_body, parse_dsml_tag, parse_glm_args,
-    parse_tool_call_json, parse_xml_invoke_body, skip_ws, BlockParse, DsmlTagMatch,
-    MAX_XML_HEAD_BYTES,
+    attr_value, could_start_known_tag, find_angle_tag_end, find_bracket_tag_end,
+    find_json_object_end, find_tool_call_close, parse_attributes, parse_dsml_invoke_body,
+    parse_dsml_tag, parse_glm_args, parse_tag_attrs, parse_tool_call_json,
+    parse_xml_invoke_body, skip_ws, BlockParse, DsmlTagMatch, MAX_XML_HEAD_BYTES,
 };
 
 const MAX_HOLD_BYTES: usize = 4 * 1024 * 1024;
@@ -39,6 +39,22 @@ pub struct PushOutput {
     pub calls: Vec<TextToolCall>,
     /// 当前是否正暂存一个已识别到的工具调用块，外层可据此发 SSE keepalive 防超时
     pub holding_call: bool,
+}
+
+/// “标签名即工具名”形态单步处理结果
+enum ToolTagStep {
+    /// 不是该形态，按普通文本继续
+    None,
+    /// 已识别但数据未收全，暂存等待更多分片
+    Hold,
+    /// 已解析出一个调用并推进缓冲区
+    Consumed(TextToolCall),
+}
+
+/// 在 `rest` 中大小写不敏感地查找闭合标签，返回其起始字节下标
+fn find_close_tag_ci(rest: &str, close_tag: &str) -> Option<usize> {
+    rest.to_ascii_lowercase()
+        .find(&close_tag.to_ascii_lowercase())
 }
 
 #[derive(Clone, Default)]
@@ -256,6 +272,101 @@ impl TextToolParser {
         }
     }
 
+    /// 判断 `rest` 是否以某个允许的工具名开头，且其后紧跟空白或标签定界符
+    fn match_tool_tag_name(&self, rest: &str) -> Option<(String, usize)> {
+        for name in &self.allowed_exact {
+            if let Some(after) = rest.strip_prefix(name.as_str()) {
+                let ok = after.is_empty()
+                    || after.starts_with(|c: char| {
+                        c.is_ascii_whitespace() || matches!(c, '>' | ']' | '<' | '/')
+                    });
+                if ok {
+                    return Some((name.clone(), name.len()));
+                }
+            }
+        }
+        None
+    }
+
+    /// `rest` 是否可能是某个允许工具名的前缀（用于分片未收全时暂存）
+    fn could_be_tool_tag_prefix(&self, rest: &str) -> bool {
+        if rest.is_empty() {
+            return true;
+        }
+        self.allowed_exact
+            .iter()
+            .any(|name| name.starts_with(rest))
+    }
+
+    /// 在缓冲区中查找最早的、以 `[` 开头的“标签名即工具名”起点
+    fn find_bracket_tag_start(&self) -> Option<usize> {
+        let mut idx = 0;
+        while let Some(rel) = self.buf[idx..].find('[') {
+            let at = idx + rel;
+            let rest = &self.buf[at + 1..];
+            if self.match_tool_tag_name(rest).is_some() {
+                return Some(at);
+            }
+            if !rest.contains('[')
+                && rest.len() <= MAX_XML_HEAD_BYTES
+                && self.could_be_tool_tag_prefix(rest)
+            {
+                return Some(at);
+            }
+            idx = at + 1;
+        }
+        None
+    }
+
+    /// 尝试把 `buf` 开头的“标签名即工具名”形态解析成一个调用
+    ///
+    /// 覆盖模型自造的 `<DeferExecuteTool toolName="Read" params={...}>...</DeferExecuteTool>`
+    /// 与 `[ToolSearch tool_names=[...]]</ToolSearch>`，标签名即工具名、属性即参数
+    fn step_tool_tag(&mut self, end: bool) -> ToolTagStep {
+        let Some(&first) = self.buf.as_bytes().first() else {
+            return ToolTagStep::None;
+        };
+        let is_bracket = first == b'[';
+        let is_angle = first == b'<';
+        if !is_bracket && !is_angle {
+            return ToolTagStep::None;
+        }
+        let rest = &self.buf[1..];
+        let Some((name, name_len)) = self.match_tool_tag_name(rest) else {
+            if !end && self.could_be_tool_tag_prefix(rest) {
+                return ToolTagStep::Hold;
+            }
+            return ToolTagStep::None;
+        };
+        let tag_end = if is_bracket {
+            find_bracket_tag_end(&self.buf)
+        } else {
+            find_angle_tag_end(&self.buf)
+        };
+        let Some(end_idx) = tag_end else {
+            if !end && self.buf.len() <= MAX_XML_HEAD_BYTES {
+                return ToolTagStep::Hold;
+            }
+            return ToolTagStep::None;
+        };
+        let attrs_raw = &self.buf[1 + name_len..end_idx];
+        let arguments = Value::Object(parse_tag_attrs(attrs_raw));
+        let after = end_idx + 1;
+        let close_tag = format!("</{name}>");
+        let rest_after = &self.buf[after..];
+        if let Some(rel) = find_close_tag_ci(rest_after, &close_tag) {
+            self.buf.drain(..after + rel + close_tag.len());
+            self.after_tag = true;
+            return ToolTagStep::Consumed(TextToolCall { name, arguments });
+        }
+        if end {
+            self.buf.drain(..after);
+            self.after_tag = true;
+            return ToolTagStep::Consumed(TextToolCall { name, arguments });
+        }
+        ToolTagStep::Hold
+    }
+
     pub fn push(&mut self, chunk: &str) -> Result<PushOutput, GatewayError> {
         if !self.enabled {
             return Ok(PushOutput {
@@ -296,7 +407,7 @@ impl TextToolParser {
                         }
                         break;
                     }
-                    if self.buf[ws_end..].starts_with('<') {
+                    if matches!(self.buf.as_bytes()[ws_end..].first(), Some(b'<') | Some(b'[')) {
                         self.buf.drain(..ws_end);
                     } else {
                         self.after_tag = false;
@@ -304,7 +415,26 @@ impl TextToolParser {
                 }
             }
 
-            let Some(lt) = self.buf.find('<') else {
+            match self.step_tool_tag(end) {
+                ToolTagStep::Consumed(call) => {
+                    calls.push(call);
+                    continue;
+                }
+                ToolTagStep::Hold => {
+                    holding_call = true;
+                    break;
+                }
+                ToolTagStep::None => {}
+            }
+
+            // 标签起点可能是 '<'，也可能是 “[工具名…” 形态的 '['
+            let angle = self.buf.find('<');
+            let bracket = self.find_bracket_tag_start();
+            let lt = match (angle, bracket) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let Some(lt) = lt else {
                 let whole = std::mem::take(&mut self.buf);
                 self.after_tag = false;
                 self.emit_visible(&mut text, &whole);
@@ -318,13 +448,17 @@ impl TextToolParser {
                 self.after_tag = false;
                 self.emit_visible(&mut text, &head);
                 if quoted {
+                    let one = self.buf[..1].to_string();
                     self.buf.drain(..1);
-                    self.emit_visible(&mut text, "<");
+                    self.emit_visible(&mut text, &one);
                     continue;
                 }
+                // 回到循环顶，让 step_tool_tag 在标签起点处重新判定
+                continue;
             } else if self.quote.is_quoted() {
+                let one = self.buf[..1].to_string();
                 self.buf.drain(..1);
-                self.emit_visible(&mut text, "<");
+                self.emit_visible(&mut text, &one);
                 continue;
             }
 
@@ -780,5 +914,36 @@ mod tests {
         assert_eq!(calls[0].arguments["toolName"], "Bash");
         assert_eq!(calls[0].arguments["params"]["command"], "echo one");
         assert_eq!(calls[1].arguments["params"]["command"], "echo two");
+    }
+
+    #[test]
+    fn recovers_tag_name_as_tool_format() {
+        // 复现会话 f142322d：模型自造“标签名即工具名”形态，
+        // [ToolSearch tool_names=[...]]</ToolSearch> 与 <DeferExecuteTool toolName=".." params={..}>...</DeferExecuteTool>
+        let input = r#"我先确认相关文件内容，再修改启动入口、提权逻辑与发布清单。
+
+[ToolSearch tool_names=["Read","Edit","Bash"]]
+</ToolSearch>
+
+<DeferExecuteTool toolName="Read" params={"file_path":"e:\\yysls\\yysls-storage-router\\Start-GUI.cmd"}>
+</DeferExecuteTool>
+
+<DeferExecuteTool toolName="Read" params={"file_path":"e:\\yysls\\yysls-storage-router\\gui.ps1","limit":25,"offset":120}>
+</DeferExecuteTool>"#;
+        let (text, calls, trunc) =
+            run_chunks(input, &["ToolSearch", "DeferExecuteTool", "Read", "Edit", "Bash"], 0);
+        assert!(!trunc);
+        assert_eq!(text.trim(), "我先确认相关文件内容，再修改启动入口、提权逻辑与发布清单。");
+        assert_eq!(calls.len(), 3, "应还原出 1 个 ToolSearch + 2 个 DeferExecuteTool");
+        assert_eq!(calls[0].name, "ToolSearch");
+        assert_eq!(calls[0].arguments["tool_names"], json!(["Read", "Edit", "Bash"]));
+        assert_eq!(calls[1].name, "DeferExecuteTool");
+        assert_eq!(calls[1].arguments["toolName"], "Read");
+        assert_eq!(
+            calls[1].arguments["params"]["file_path"],
+            "e:\\yysls\\yysls-storage-router\\Start-GUI.cmd"
+        );
+        assert_eq!(calls[2].arguments["params"]["limit"], 25);
+        assert_eq!(calls[2].arguments["params"]["offset"], 120);
     }
 }
