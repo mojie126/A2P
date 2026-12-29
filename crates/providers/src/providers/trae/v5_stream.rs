@@ -37,6 +37,7 @@ pub(crate) trait FrameSink {
 const MAX_ROUNDS: usize = 10;
 const MAX_THOUGHT_RETRIES: usize = 3;
 const MAX_TOOL_REJECT_RETRIES: usize = 2;
+const MAX_NATIVE_SEARCH_RETRIES: usize = 3;
 const MAX_TOOL_SLOTS: usize = 512;
 const MAX_TOOL_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_REASONING_BUFFER: usize = 8 * 1024 * 1024;
@@ -330,6 +331,7 @@ pub(crate) struct V5Runner<'a, S: FrameSink> {
     usage_agg: UsageAgg,
     think_retries: usize,
     tool_reject_retries: usize,
+    native_search_retries: usize,
 }
 
 impl<'a, S: FrameSink> V5Runner<'a, S> {
@@ -362,6 +364,7 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
             usage_agg: UsageAgg::default(),
             think_retries: 0,
             tool_reject_retries: 0,
+            native_search_retries: 0,
         }
     }
 
@@ -786,14 +789,40 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
             // 因此直接作为本轮最终工具调用收口给客户端，客户端执行后带 tool 结果再来
             if !round.native_text_calls.is_empty() {
                 let mut out_calls = Vec::new();
+                let mut search_names: Vec<String> = Vec::new();
                 for (name, args_json) in &round.native_text_calls {
                     if name.trim().is_empty() {
                         continue;
                     }
                     let args = serde_json::from_str::<Value>(args_json).unwrap_or_else(|_| json!({}));
+                    // ToolSearch 是 Trae 工具发现伪工具，绝不能透传给客户端（客户端没有它），
+                    // 收集要搜的工具名，下面把 tool_search_text 作为用户文本喂回上游续轮
+                    if name == "ToolSearch" {
+                        search_names.extend(extract_search_names(&args));
+                        continue;
+                    }
                     if let Some((final_name, final_args)) = self.emit_params(name, args) {
-                        let id = format!("call_{}", v5_proto::random_hex(8).unwrap_or_default());
-                        out_calls.push((id, final_name, final_args));
+                        // 只放行客户端声明或 offered 里的真实工具，其余（未知伪工具）丢弃，
+                        // 对齐结构化路径的 is_real 判定，避免把客户端没有的工具发出去
+                        if self.declared.contains(&final_name)
+                            || self.offered.iter().any(|t| t.name.eq_ignore_ascii_case(&final_name))
+                        {
+                            let id = format!("call_{}", v5_proto::random_hex(8).unwrap_or_default());
+                            out_calls.push((id, final_name, final_args));
+                        }
+                    }
+                }
+                // 正文恢复出的纯 ToolSearch：上游那轮是纯文本（无 tool_use），不能走
+                // tool_results，改用追加用户文本（合法历史）把工具说明喂回继续本轮
+                if out_calls.is_empty()
+                    && !search_names.is_empty()
+                    && self.native_search_retries < MAX_NATIVE_SEARCH_RETRIES
+                {
+                    let text = tool_search_text(&search_names, &self.offered);
+                    if let Some(next) = self.continue_with_user_text(opener, &text).await? {
+                        self.native_search_retries += 1;
+                        reader = next;
+                        continue;
                     }
                 }
                 if !out_calls.is_empty() {
