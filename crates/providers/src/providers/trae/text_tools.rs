@@ -272,17 +272,24 @@ impl TextToolParser {
         }
     }
 
-    /// 判断 `rest` 是否以某个允许的工具名开头，且其后紧跟空白或标签定界符
+    /// 判断 `rest` 是否以某个允许的工具名开头（大小写不敏感），返回规范名与消耗字节数
     fn match_tool_tag_name(&self, rest: &str) -> Option<(String, usize)> {
-        for name in &self.allowed_exact {
-            if let Some(after) = rest.strip_prefix(name.as_str()) {
-                let ok = after.is_empty()
-                    || after.starts_with(|c: char| {
-                        c.is_ascii_whitespace() || matches!(c, '>' | ']' | '<' | '/')
-                    });
-                if ok {
-                    return Some((name.clone(), name.len()));
-                }
+        for canonical in self.allowed_exact.iter() {
+            let nlen = canonical.len();
+            if rest.len() < nlen || !rest.is_char_boundary(nlen) {
+                continue;
+            }
+            let head = &rest[..nlen];
+            if !head.eq_ignore_ascii_case(canonical) {
+                continue;
+            }
+            let after = &rest[nlen..];
+            let ok = after.is_empty()
+                || after.starts_with(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, '>' | ']' | '<' | '/' | '{' | '=')
+                });
+            if ok {
+                return Some((canonical.clone(), nlen));
             }
         }
         None
@@ -318,6 +325,31 @@ impl TextToolParser {
         None
     }
 
+    /// 在缓冲区中查找最早的裸工具名起点（模型把工具调用写成无定界的 `Tool{...}` 串接）
+    ///
+    /// 仅当工具名后紧跟 `{`、`={` 或 `= {` 才算起点，按字符边界扫描，避免误伤正文
+    fn find_bare_start(&self) -> Option<usize> {
+        let mut st = 0;
+        while st < self.buf.len() {
+            let rest = &self.buf[st..];
+            let ch = match rest.chars().next() {
+                Some(c) => c,
+                None => break,
+            };
+            if ch.is_ascii_alphanumeric() {
+                if let Some((_, name_len)) = self.match_tool_tag_name(rest) {
+                    let after = &rest[name_len..];
+                    // 仅“工具名紧贴 {”或“工具名={" 才视为起点，避免误伤正文与属性形态
+                    if after.starts_with('{') || after.starts_with("={") || after.starts_with("= {") {
+                        return Some(st);
+                    }
+                }
+            }
+            st += ch.len_utf8();
+        }
+        None
+    }
+
     /// 尝试把 `buf` 开头的“标签名即工具名”形态解析成一个调用
     ///
     /// 覆盖模型自造的 `<DeferExecuteTool toolName="Read" params={...}>...</DeferExecuteTool>`
@@ -328,16 +360,95 @@ impl TextToolParser {
         };
         let is_bracket = first == b'[';
         let is_angle = first == b'<';
-        if !is_bracket && !is_angle {
+        let is_bare = first.is_ascii_alphanumeric();
+        if !is_bracket && !is_angle && !is_bare {
             return ToolTagStep::None;
         }
-        let rest = &self.buf[1..];
+        // 定界形态跳过一个定界符，裸形态从工具名首字符起
+        let (rest, base) = if is_bracket || is_angle {
+            (&self.buf[1..], 1usize)
+        } else {
+            (&self.buf[..], 0usize)
+        };
         let Some((name, name_len)) = self.match_tool_tag_name(rest) else {
             if !end && self.could_be_tool_tag_prefix(rest) {
                 return ToolTagStep::Hold;
             }
             return ToolTagStep::None;
         };
+        let ws = skip_ws(&self.buf, base + name_len);
+        if ws >= self.buf.len() {
+            if !end {
+                return ToolTagStep::Hold;
+            }
+            self.buf.clear();
+            return ToolTagStep::None;
+        }
+        let first_after = self.buf.as_bytes()[ws];
+
+        // C) 标签名后直接跟 JSON 对象：<Tool{...}> / [Tool{...}] / Tool{...}
+        if first_after == b'{' {
+            let (arguments, adv) = match find_json_object_end(&self.buf[ws..]) {
+                Some(n) => {
+                    let raw = &self.buf[ws..ws + n];
+                    (
+                        serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
+                        ws + n,
+                    )
+                }
+                None => {
+                    if !end {
+                        return ToolTagStep::Hold;
+                    }
+                    return ToolTagStep::None;
+                }
+            };
+            let closing = if is_angle {
+                Some('>')
+            } else if is_bracket {
+                Some(']')
+            } else {
+                None
+            };
+            let mut pos = adv;
+            if let Some(closing) = closing {
+                let tail = &self.buf[adv..];
+                let tw = skip_ws(tail, 0);
+                if let Some(ch) = tail[tw..].chars().next() {
+                    if ch == closing {
+                        pos = adv + tw + ch.len_utf8();
+                    }
+                }
+            }
+            self.buf.drain(..pos);
+            self.after_tag = true;
+            return ToolTagStep::Consumed(TextToolCall { name, arguments });
+        }
+
+        // D) 工具名与 JSON 之间用 `=` 连接：Tool={...}
+        if first_after == b'=' {
+            let json_start = skip_ws(&self.buf, ws + 1);
+            if self.buf.as_bytes().get(json_start) != Some(&b'{') {
+                return ToolTagStep::None;
+            }
+            let Some(n) = find_json_object_end(&self.buf[json_start..]) else {
+                if !end {
+                    return ToolTagStep::Hold;
+                }
+                return ToolTagStep::None;
+            };
+            let consumed = json_start + n;
+            let end_ok = end || self.buf.len() > consumed;
+            if end_ok {
+                let raw = &self.buf[json_start..consumed];
+                let arguments = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+                self.buf.drain(..consumed);
+                self.after_tag = true;
+                return ToolTagStep::Consumed(TextToolCall { name, arguments });
+            }
+            return ToolTagStep::None;
+        }
+
         let tag_end = if is_bracket {
             find_bracket_tag_end(&self.buf)
         } else {
@@ -349,7 +460,7 @@ impl TextToolParser {
             }
             return ToolTagStep::None;
         };
-        let attrs_raw = &self.buf[1 + name_len..end_idx];
+        let attrs_raw = &self.buf[base + name_len..end_idx];
         let arguments = Value::Object(parse_tag_attrs(attrs_raw));
         let after = end_idx + 1;
         let close_tag = format!("</{name}>");
@@ -427,24 +538,28 @@ impl TextToolParser {
                 ToolTagStep::None => {}
             }
 
-            // 标签起点可能是 '<'，也可能是 “[工具名…” 形态的 '['
+            // 标签起点可能是 '<'、“[工具名…” 形态的 '['
             let angle = self.buf.find('<');
             let bracket = self.find_bracket_tag_start();
-            let lt = match (angle, bracket) {
+            let bare = self.find_bare_start();
+            let lt = [angle, bracket].into_iter().flatten().min();
+            // 裸工具名起点在无 '<'/']' 更早命中时生效（典型：串接的 `Bash{...}Bash{...}`）
+            let start = match (lt, bare) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            let Some(lt) = lt else {
+            // step_tool_tag 已确认 buf 开头不是工具起点；若起点在中间则先剥离前缀
+            let Some(start) = start else {
                 let whole = std::mem::take(&mut self.buf);
                 self.after_tag = false;
                 self.emit_visible(&mut text, &whole);
                 break;
             };
 
-            if lt > 0 {
-                let head = self.buf[..lt].to_string();
+            if start > 0 {
+                let head = self.buf[..start].to_string();
                 let quoted = self.is_quoted_after(&head);
-                self.buf.drain(..lt);
+                self.buf.drain(..start);
                 self.after_tag = false;
                 self.emit_visible(&mut text, &head);
                 if quoted {
@@ -453,7 +568,7 @@ impl TextToolParser {
                     self.emit_visible(&mut text, &one);
                     continue;
                 }
-                // 回到循环顶，让 step_tool_tag 在标签起点处重新判定
+                // 回到循环顶，让 step_tool_tag 在起点处重新判定
                 continue;
             } else if self.quote.is_quoted() {
                 let one = self.buf[..1].to_string();
@@ -1003,5 +1118,35 @@ mod tests {
         assert_eq!(calls[1].name, "DeferExecuteTool");
         assert_eq!(calls[1].arguments["toolName"], "Read");
         assert_eq!(calls[1].arguments["params"]["file_path"], "a.rs");
+    }
+
+    #[test]
+    fn recovers_bare_and_tagged_json_object_formats() {
+        // 复现会话 4f179683：
+        // A) 裸工具名紧跟 JSON 串接：Bash{...}Bash{...}（无任何定界）
+        // B) 标签名后紧跟 JSON：<DeferExecuteTool{...}>、[ToolSearch{...}]
+        let input = concat!(
+            "先确认改动。\n",
+            "Bash{\"command\":\"git status\",\"description\":\"状态\"}",
+            "Bash{\"command\":\"git diff\",\"description\":\"差异\"}\n",
+            "[ToolSearch{\"tool_names\":[\"Bash\",\"Read\"]}]\n",
+            "<DeferExecuteTool{\"toolName\":\"Bash\",\"params\":{\"command\":\"cargo test\"}}>"
+        );
+        let (text, calls, trunc) = run_chunks(
+            input,
+            &["ToolSearch", "DeferExecuteTool", "Bash", "Read"],
+            0,
+        );
+        assert!(!trunc);
+        assert_eq!(text.trim(), "先确认改动。");
+        assert_eq!(calls.len(), 4, "2 个裸 Bash + 1 个 ToolSearch + 1 个角括号 DeferExecuteTool");
+        assert_eq!(calls[0].name, "Bash");
+        assert_eq!(calls[0].arguments["command"], "git status");
+        assert_eq!(calls[1].arguments["command"], "git diff");
+        assert_eq!(calls[2].name, "ToolSearch");
+        assert_eq!(calls[2].arguments["tool_names"], json!(["Bash", "Read"]));
+        assert_eq!(calls[3].name, "DeferExecuteTool");
+        assert_eq!(calls[3].arguments["toolName"], "Bash");
+        assert_eq!(calls[3].arguments["params"]["command"], "cargo test");
     }
 }
