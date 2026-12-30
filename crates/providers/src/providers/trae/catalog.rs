@@ -141,6 +141,7 @@ pub fn parse(groups: &[Value]) -> Catalog {
         let name_readings = choices.clone();
         choices.sort_by_key(|(function, entry)| {
             std::cmp::Reverse((
+                !is_chat_mode(function),
                 dev_detail(entry).is_some(),
                 !misnamed(function, entry, &name_readings, &groups),
                 !agreed.is_empty() && display_name(entry) == agreed,
@@ -165,7 +166,9 @@ pub fn parse(groups: &[Value]) -> Catalog {
         }
         let mut max_readings = group.readings.clone();
         max_readings
-            .sort_by_key(|(_, entry)| (display_name(entry) != agreed, !is_selectable(entry)));
+            .sort_by_key(|(function, entry)| {
+                (is_chat_mode(function), display_name(entry) != agreed, !is_selectable(entry))
+            });
         let mut max_routes = Vec::new();
         for (function, entry) in &max_readings {
             if !is_selectable(entry) {
@@ -284,6 +287,13 @@ fn agreed_name(readings: &[(&str, &Value)]) -> String {
     } else {
         String::new()
     }
+}
+
+/// `chat_v3` 是 Trae IDE 的 Chat 模式，上游会给模型注入只读系统提示，
+/// 模型据此自称处于只读模式；同一模型在其它 function 也有条目时优先走其它通道，
+/// 只有 `chat_v3` 独有的模型（如 deepseek-v4.1-flash-1214）才落回该通道
+fn is_chat_mode(function: &str) -> bool {
+    function == "chat_v3"
 }
 
 fn misnamed(
@@ -571,4 +581,48 @@ fn text(object: &Value, key: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(name: &str) -> Value {
+        json!({
+            "config_name": name,
+            "display_config": { "display_name": name },
+            "context_window_tokens": { "dev": 200000, "max": 1000000 },
+            "model_detail_list": [
+                { "model_name": format!("{name}__dev"), "max_tokens": 32000 },
+                { "model_name": format!("{name}__max"), "max_tokens": 128000 }
+            ]
+        })
+    }
+
+    #[test]
+    fn prefers_non_chat_function_over_chat_v3() {
+        // 同一模型在 chat_v3 与 solo_agent 都有条目：优先 solo_agent，避免落到只读 Chat 模式
+        let groups = vec![
+            json!({ "function": "chat_v3", "config_info_list": [entry("deepseek-x")] }),
+            json!({ "function": "solo_agent", "config_info_list": [entry("deepseek-x")] }),
+        ];
+        let catalog = parse(&groups);
+        let routes = catalog.routes.get("deepseek-x").expect("普通档路由");
+        assert_eq!(routes[0].function, "solo_agent");
+        let max_routes = catalog.routes.get("deepseek-x-max").expect("Max 档路由");
+        assert_eq!(max_routes[0].function, "solo_agent");
+    }
+
+    #[test]
+    fn keeps_chat_v3_when_it_is_the_only_function() {
+        let groups = vec![
+            json!({ "function": "chat_v3", "config_info_list": [entry("deepseek-only-chat")] }),
+        ];
+        let catalog = parse(&groups);
+        let routes = catalog.routes.get("deepseek-only-chat").expect("普通档路由");
+        assert_eq!(routes[0].function, "chat_v3");
+        let max_routes = catalog.routes.get("deepseek-only-chat-max").expect("Max 档路由");
+        assert_eq!(max_routes[0].function, "chat_v3");
+    }
 }
