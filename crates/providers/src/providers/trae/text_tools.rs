@@ -57,6 +57,17 @@ fn find_close_tag_ci(rest: &str, close_tag: &str) -> Option<usize> {
         .find(&close_tag.to_ascii_lowercase())
 }
 
+/// ASCII 大小写不敏感前缀判断
+fn starts_with_ci(s: &str, pat: &str) -> bool {
+    s.len() >= pat.len() && s.as_bytes()[..pat.len()].eq_ignore_ascii_case(pat.as_bytes())
+}
+
+/// ASCII 大小写不敏感子串查找
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    hay.to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
+}
+
 #[derive(Clone, Default)]
 struct QuoteState {
     at_line_start: bool,
@@ -478,6 +489,73 @@ impl TextToolParser {
         ToolTagStep::Hold
     }
 
+    /// 识别字段标签形态：`<toolName>名</toolName><params>{json}</params>`，可选残留 `</名>`
+    ///
+    /// 模型把工具名与参数拆成两个字段标签输出，工具名取自 toolName，参数取 params 内 JSON
+    fn step_field_tag(&mut self, end: bool) -> ToolTagStep {
+        const OPEN: &str = "<toolName>";
+        const CLOSE: &str = "</toolName>";
+        const PARAMS_OPEN: &str = "<params>";
+        const PARAMS_CLOSE: &str = "</params>";
+        if !starts_with_ci(&self.buf, OPEN) {
+            // 可能是尚未收全的 <toolName> 前缀，暂存等待后续分片
+            if !end && self.buf.len() < OPEN.len() && starts_with_ci(OPEN, &self.buf) {
+                return ToolTagStep::Hold;
+            }
+            return ToolTagStep::None;
+        }
+        let rest = &self.buf[OPEN.len()..];
+        let Some(close_pos) = find_ci(rest, CLOSE) else {
+            if !end {
+                return ToolTagStep::Hold;
+            }
+            return ToolTagStep::None;
+        };
+        let name = rest[..close_pos].trim().to_string();
+        let mut pos = OPEN.len() + close_pos + CLOSE.len();
+        let ws = skip_ws(&self.buf, pos);
+        pos = ws;
+        if pos >= self.buf.len() {
+            if !end {
+                return ToolTagStep::Hold;
+            }
+            return ToolTagStep::None;
+        }
+        if !starts_with_ci(&self.buf[pos..], PARAMS_OPEN) {
+            // 可能是尚未收全的 <params> 前缀
+            if !end
+                && self.buf.len() - pos < PARAMS_OPEN.len()
+                && starts_with_ci(PARAMS_OPEN, &self.buf[pos..])
+            {
+                return ToolTagStep::Hold;
+            }
+            return ToolTagStep::None;
+        }
+        let pstart = pos + PARAMS_OPEN.len();
+        let Some(pend_rel) = find_ci(&self.buf[pstart..], PARAMS_CLOSE) else {
+            if !end {
+                return ToolTagStep::Hold;
+            }
+            return ToolTagStep::None;
+        };
+        let raw = self.buf[pstart..pstart + pend_rel].trim();
+        let arguments = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+        pos = pstart + pend_rel + PARAMS_CLOSE.len();
+        // 可选残留闭合标签 </名>
+        let tail = &self.buf[pos..];
+        let tw = skip_ws(tail, 0);
+        let close_tag = format!("</{name}>");
+        if starts_with_ci(&tail[tw..], &close_tag) {
+            pos += tw + close_tag.len();
+        }
+        self.buf.drain(..pos);
+        self.after_tag = true;
+        if name.is_empty() {
+            return ToolTagStep::None;
+        }
+        ToolTagStep::Consumed(TextToolCall { name, arguments })
+    }
+
     pub fn push(&mut self, chunk: &str) -> Result<PushOutput, GatewayError> {
         if !self.enabled {
             return Ok(PushOutput {
@@ -527,6 +605,42 @@ impl TextToolParser {
             }
 
             match self.step_tool_tag(end) {
+                ToolTagStep::Consumed(call) => {
+                    calls.push(call);
+                    continue;
+                }
+                ToolTagStep::Hold => {
+                    holding_call = true;
+                    break;
+                }
+                ToolTagStep::None => {}
+            }
+
+            // 残留的工具闭合标签（如模型在调用后多写的 `</ToolSearch>`）：直接吞掉
+            if self.buf.starts_with("</") {
+                if let Some(end_idx) = self.buf.find('>') {
+                    let inner = self.buf[2..end_idx].trim();
+                    if !inner.contains(char::is_whitespace)
+                        && self.allowed_exact.iter().any(|n| n.eq_ignore_ascii_case(inner))
+                    {
+                        self.buf.drain(..end_idx + 1);
+                        self.after_tag = true;
+                        continue;
+                    }
+                } else if !end {
+                    let rest = &self.buf[2..];
+                    if self
+                        .allowed_exact
+                        .iter()
+                        .any(|n| n.starts_with(rest) || rest.is_empty())
+                    {
+                        holding_call = true;
+                        break;
+                    }
+                }
+            }
+
+            match self.step_field_tag(end) {
                 ToolTagStep::Consumed(call) => {
                     calls.push(call);
                     continue;
@@ -1148,5 +1262,31 @@ mod tests {
         assert_eq!(calls[3].name, "DeferExecuteTool");
         assert_eq!(calls[3].arguments["toolName"], "Bash");
         assert_eq!(calls[3].arguments["params"]["command"], "cargo test");
+    }
+
+    #[test]
+    fn recovers_field_tag_toolname_params_format() {
+        // 复现会话 4f179683 第 768 行：模型把工具名与参数拆成 <toolName>/<params> 字段标签，
+        // 并在末尾多写一个残留闭合标签 </ToolSearch>
+        let input = concat!(
+            "我先加载工具，复核工作区改动与相关文档现状。\n\n",
+            "<toolName>ToolSearch</toolName>\n",
+            "<params>{\"tool_names\":[\"Bash\",\"Read\",\"Grep\",\"Edit\"]}</params>\n",
+            "</ToolSearch>\n",
+            "<toolName>DeferExecuteTool</toolName>\n",
+            "<params>{\"toolName\":\"Bash\",\"params\":{\"command\":\"ls\"}}</params>"
+        );
+        let allowed = ["ToolSearch", "DeferExecuteTool", "Bash", "Read", "Grep", "Edit"];
+        for step in [0, 1, 5, 11] {
+            let (text, calls, trunc) = run_chunks(input, &allowed, step);
+            assert!(!trunc, "step={step}");
+            assert_eq!(text.trim(), "我先加载工具，复核工作区改动与相关文档现状。", "step={step}");
+            assert_eq!(calls.len(), 2, "step={step}");
+            assert_eq!(calls[0].name, "ToolSearch");
+            assert_eq!(calls[0].arguments["tool_names"], json!(["Bash", "Read", "Grep", "Edit"]));
+            assert_eq!(calls[1].name, "DeferExecuteTool");
+            assert_eq!(calls[1].arguments["toolName"], "Bash");
+            assert_eq!(calls[1].arguments["params"]["command"], "ls");
+        }
     }
 }
