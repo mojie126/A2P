@@ -494,6 +494,7 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
         let mut rejected_tools: Vec<String> = Vec::new();
         let mut text_calls: Vec<TextToolCall> = Vec::new();
         let mut text_tools = if self.offered.is_empty() && self.declared.is_empty() {
+            crate::logging::verbose("[Trae]", "v5 文本工具解析器未启用：declared 与 offered 均为空");
             TextToolParser::disabled()
         } else {
             let mut allowed = Vec::with_capacity(self.declared.len() + self.offered.len() + 2);
@@ -701,6 +702,13 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
                     // 状态机截留还原：普通正文实时下发，调用块被吸收，半截标记暂存
                     let out = text_tools.push(delta)?;
                     if !out.text.is_empty() {
+                        // 仍按正文下发但疑似工具调用文本：记录下来供排查解析器漏识别
+                        if out.text.contains("ToolSearch") || out.text.contains("DeferExecuteTool") {
+                            crate::logging::verbose(
+                                "[Trae]",
+                                &format!("v5 正文疑似工具调用未被截留：{:?}", out.text),
+                            );
+                        }
                         if !out.text.trim().is_empty() {
                             self.said_text = true;
                         }
@@ -841,6 +849,20 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
                 .iter()
                 .filter(|(_, name, _)| name == "ToolSearch")
                 .collect();
+            if !text_parsed.is_empty() || !native_parsed.is_empty() {
+                crate::logging::verbose(
+                    "[Trae]",
+                    &format!(
+                        "v5 本轮调用采样：text_calls={:?} native={} text_searches={} declared={} offered={} finish={}",
+                        text_parsed.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>(),
+                        native_parsed.len(),
+                        text_searches.len(),
+                        self.declared.len(),
+                        self.offered.len(),
+                        round.finish
+                    ),
+                );
+            }
 
             if round.finish == "tool_calls" && !native_searches.is_empty() && real.is_empty() {
                 if self.context_id.is_empty() {
@@ -1203,5 +1225,39 @@ mod tests {
             ..Route::fallback("glm-5.3-flash", "solo_agent")
         };
         assert!(is_max_route(&legacy_name));
+    }
+
+    /// 模拟上游真实 SSE 帧：output_text_delta 的 delta 是裸 ToolSearch{...}
+    /// 验证解码器 + 文本解析器整条链路能把这个调用截留出来
+    #[test]
+    fn output_text_delta_with_bare_toolsearch_is_captured() {
+        let line = format!(
+            "event: output_text_delta\ndata: {{\"delta\":{}}}\n\n",
+            serde_json::to_string("ToolSearch{\"tool_names\": [\"Edit\", \"Write\", \"show_diff\", \"MultiEdit\"]}").unwrap()
+        );
+        let mut dec = V5SseDecoder::default();
+        let frames = dec.push(line.as_bytes()).expect("frame");
+        let mut parser = TextToolParser::new([
+            "ToolSearch",
+            "DeferExecuteTool",
+            "Edit",
+            "Write",
+            "show_diff",
+            "MultiEdit",
+        ]);
+        let mut calls = Vec::new();
+        for (ev, data) in &frames {
+            assert_eq!(ev, "output_text_delta");
+            let v: Value = serde_json::from_str(data).unwrap();
+            if let Some(d) = v.get("delta").and_then(Value::as_str) {
+                let out = parser.push(d).unwrap();
+                assert!(out.text.is_empty(), "正文不应泄漏: {:?}", out.text);
+                calls.extend(out.calls);
+            }
+        }
+        let tail = parser.finish().unwrap();
+        calls.extend(tail.calls);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "ToolSearch");
     }
 }
