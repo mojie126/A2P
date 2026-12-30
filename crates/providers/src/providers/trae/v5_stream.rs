@@ -38,6 +38,7 @@ const MAX_ROUNDS: usize = 10;
 const MAX_THOUGHT_RETRIES: usize = 3;
 const MAX_TOOL_REJECT_RETRIES: usize = 2;
 const MAX_TEXT_SEARCH_ROUNDS: usize = 3;
+const MAX_LOOP_RETRIES: usize = 2;
 const MAX_TOOL_SLOTS: usize = 512;
 const MAX_TOOL_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_REASONING_BUFFER: usize = 8 * 1024 * 1024;
@@ -45,6 +46,7 @@ const TOOL_KEEPALIVE_INTERVAL_MS: i64 = 5_000;
 const STALL_TIMEOUT_MS: i64 = 90_000;
 
 const THINK_ON_PROMPT: &str = "Your previous reply ended after reasoning only, before you wrote any answer or made any tool call. Do not start your reasoning over: keep it short and write the answer or make the tool call directly now.";
+const LOOP_RETRY_PROMPT: &str = "Your previous reply was interrupted because its content started repeating. Continue the task now with new content; do not repeat earlier text or reasoning.";
 
 fn err(status: i32, msg: impl Into<String>) -> GatewayError {
     GatewayError::with_status(status, msg.into())
@@ -334,6 +336,7 @@ pub(crate) struct V5Runner<'a, S: FrameSink> {
     think_retries: usize,
     tool_reject_retries: usize,
     text_search_retries: usize,
+    loop_retries: usize,
 }
 
 impl<'a, S: FrameSink> V5Runner<'a, S> {
@@ -367,6 +370,7 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
             think_retries: 0,
             tool_reject_retries: 0,
             text_search_retries: 0,
+            loop_retries: 0,
         }
     }
 
@@ -778,7 +782,21 @@ impl<'a, S: FrameSink> V5Runner<'a, S> {
         for _round in 0..MAX_ROUNDS {
             let round = match self.consume_round(&mut reader).await {
                 Ok(r) => r,
-                Err(e) => return Err(self.fail_and_close(e).await),
+                Err(e) => {
+                    // 上游对模型输出重复内容会报 content loop detected：追加一段短续问再试
+                    if e.message.to_ascii_lowercase().contains("content loop detected")
+                        && self.loop_retries < MAX_LOOP_RETRIES
+                        && !self.context_id.is_empty()
+                    {
+                        if let Some(next) = self.continue_with_user_text(opener, LOOP_RETRY_PROMPT).await? {
+                            self.loop_retries += 1;
+                            crate::logging::verbose("[Trae]", "上游报 content loop detected，已追加用户文本续轮重试");
+                            reader = next;
+                            continue;
+                        }
+                    }
+                    return Err(self.fail_and_close(e).await);
+                }
             };
             if let Some(usage) = round.usage.clone() {
                 self.usage_agg.add_round(&usage);

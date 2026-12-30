@@ -589,14 +589,20 @@ impl TextToolParser {
             }
             if self.after_tag {
                 let ws_end = skip_ws(&self.buf, 0);
-                if ws_end > 0 {
-                    if ws_end == self.buf.len() {
-                        if end {
-                            self.buf.clear();
-                        }
-                        break;
+                if ws_end == self.buf.len() {
+                    if end {
+                        self.buf.clear();
                     }
-                    if matches!(self.buf.as_bytes()[ws_end..].first(), Some(b'<') | Some(b'[')) {
+                    break;
+                }
+                let next = self.buf.as_bytes()[ws_end];
+                if next == b'>' {
+                    // 调用后多写的孤立 `>` 属残留闭合符，连同前导空白一并吞掉
+                    self.buf.drain(..ws_end + 1);
+                    continue;
+                }
+                if ws_end > 0 {
+                    if matches!(next, b'<' | b'[') {
                         self.buf.drain(..ws_end);
                     } else {
                         self.after_tag = false;
@@ -1287,6 +1293,25 @@ mod tests {
             assert_eq!(calls[1].name, "DeferExecuteTool");
             assert_eq!(calls[1].arguments["toolName"], "Bash");
             assert_eq!(calls[1].arguments["params"]["command"], "ls");
+        }
+    }
+
+    #[test]
+    fn swallows_stray_gt_after_call() {
+        // 复现会话 4f179683 第 791/829 行：调用后多写的孤立 `>` 漏成可见文本
+        let input = concat!(
+            "我先确认最新提交内容和文档状态。\n\n",
+            "<toolName>ToolSearch</toolName>\n",
+            "<params>{\"tool_names\":[\"Bash\"]}</params>\n",
+            "</ToolSearch>\n>\n\n"
+        );
+        let allowed = ["ToolSearch", "DeferExecuteTool", "Bash"];
+        for step in [0, 1, 7] {
+            let (text, calls, trunc) = run_chunks(input, &allowed, step);
+            assert!(!trunc, "step={step}");
+            assert_eq!(text.trim(), "我先确认最新提交内容和文档状态。", "step={step}");
+            assert_eq!(calls.len(), 1, "step={step}");
+            assert_eq!(calls[0].name, "ToolSearch");
         }
     }
 }
