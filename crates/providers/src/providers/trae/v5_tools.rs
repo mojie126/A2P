@@ -14,6 +14,8 @@ use super::v5_media;
 use super::v5_proto;
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
+/// `history` 事件（含完整历史消息）可远大于普通事件，对齐上游放宽到 32 MB
+const MAX_HISTORY_EVENT_BYTES: usize = 32 * 1024 * 1024;
 
 fn http_err(status: i32, msg: impl Into<String>) -> GatewayError {
     GatewayError::with_status(status, msg.into())
@@ -31,6 +33,20 @@ pub(crate) struct V5SseDecoder {
 }
 
 impl V5SseDecoder {
+    /// 当前事件的大小上限：`history` 或尚未读到 event 名时按历史事件放宽
+    fn current_event_limit(&self) -> usize {
+        let ev = self.event.trim();
+        if ev.is_empty() || ev.eq_ignore_ascii_case("history") {
+            MAX_HISTORY_EVENT_BYTES
+        } else {
+            MAX_EVENT_BYTES
+        }
+    }
+
+    fn event_too_large() -> GatewayError {
+        http_err(502, "Trae v5 单个流式事件超过大小限制").with_code("trae_v5_event_too_large")
+    }
+
     fn end_line(&mut self, out: &mut Vec<(String, String)>) -> Result<(), GatewayError> {
         let bytes = std::mem::take(&mut self.line);
         let line = std::str::from_utf8(&bytes)
@@ -42,6 +58,9 @@ impl V5SseDecoder {
             self.bytes = 0;
         } else if let Some(ev) = line.strip_prefix("event:") {
             self.event = ev.trim().to_string();
+            if self.bytes > self.current_event_limit() {
+                return Err(Self::event_too_large());
+            }
         } else if let Some(d) = line.strip_prefix("data:") {
             if !self.data.is_empty() {
                 self.data.push('\n');
@@ -51,24 +70,37 @@ impl V5SseDecoder {
         Ok(())
     }
 
-    pub(crate) fn push(&mut self, input: &[u8]) -> Result<Vec<(String, String)>, GatewayError> {
+    pub(crate) fn push(&mut self, mut input: &[u8]) -> Result<Vec<(String, String)>, GatewayError> {
         let mut frames = Vec::new();
-        for &byte in input {
+        while !input.is_empty() {
             if self.skip_lf {
                 self.skip_lf = false;
-                if byte == b'\n' {
+                if input[0] == b'\n' {
+                    input = &input[1..];
                     continue;
                 }
             }
-            self.bytes = self.bytes.saturating_add(1);
-            if self.bytes > MAX_EVENT_BYTES {
-                return Err(http_err(502, "Trae v5 单个流式事件超过大小限制"));
-            }
-            if matches!(byte, b'\r' | b'\n') {
-                self.end_line(&mut frames)?;
-                self.skip_lf = byte == b'\r';
-            } else {
-                self.line.push(byte);
+            let limit = self.current_event_limit();
+            match input.iter().position(|&b| b == b'\r' || b == b'\n') {
+                Some(pos) => {
+                    let sep = input[pos];
+                    self.bytes = self.bytes.saturating_add(pos + 1);
+                    if self.bytes > limit {
+                        return Err(Self::event_too_large());
+                    }
+                    self.line.extend_from_slice(&input[..pos]);
+                    self.end_line(&mut frames)?;
+                    self.skip_lf = sep == b'\r';
+                    input = &input[pos + 1..];
+                }
+                None => {
+                    self.bytes = self.bytes.saturating_add(input.len());
+                    if self.bytes > limit {
+                        return Err(Self::event_too_large());
+                    }
+                    self.line.extend_from_slice(input);
+                    break;
+                }
             }
         }
         Ok(frames)
@@ -745,5 +777,26 @@ pub(crate) fn tool_rule_text(offered: &[OfferedTool]) -> String {
     format!(
         "\n\n[Tool use in this session]\nThe tools of this session are loaded on demand: to use any tool you call ToolSearch first and then DeferExecuteTool, in exactly this form:\n1. ToolSearch({{\"tool_names\":[\"<ToolName>\"]}})\n2. DeferExecuteTool({{\"toolName\":\"<ToolName>\",\"params\":{{<arguments of the tool>}}}})\nExample: for the tool named {name}, call ToolSearch({{\"tool_names\":[\"{name}\"]}}) and then DeferExecuteTool({{\"toolName\":\"{name}\",\"params\":{params}}}).\nEvery tool call goes through ToolSearch first and then DeferExecuteTool, even when the conversation above shows earlier tool calls in another form. Never write a tool call as plain text, and never end your turn with only a description of what you intend to do. If the task needs a tool, finish this turn with the DeferExecuteTool call."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_event_may_exceed_default_event_limit() {
+        // history 事件（完整历史消息）放宽到 32 MB，普通事件仍 1 MB
+        let mut decoder = V5SseDecoder::default();
+        let big = "x".repeat(2 * 1024 * 1024);
+        let frame = format!("event: history\ndata: {{\"secret\":\"{big}\"}}\n\n");
+        let frames = decoder.push(frame.as_bytes()).expect("history 事件应允许超过 1 MB");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].0, "history");
+
+        let mut small = V5SseDecoder::default();
+        let frame = format!("event: output_text_delta\ndata: {{\"delta\":\"{big}\"}}\n\n");
+        let err = small.push(frame.as_bytes()).expect_err("普通事件超 1 MB 仍应报错");
+        assert!(err.message.contains("单个流式事件超过大小限制"));
+    }
 }
 
