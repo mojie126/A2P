@@ -91,17 +91,22 @@ rustup target add x86_64-unknown-linux-gnu
 ```
 
 Download zig (for example `zig-x86_64-windows-0.14.1.zip`, verify its sha256,
-then unzip) and wrap it in a small script that: rewrites
-`x86_64-unknown-linux-gnu` to zig's `x86_64-linux-gnu`, drops the
-`-mtune=generic` that zig rejects, changes `-march=x86-64` to `-march=x86_64`,
-and adds `-target x86_64-linux-gnu` when rustc invokes it as the linker (rustc
-does not pass a target there).
+then unzip to `%TEMP%\zig\zig-x86_64-windows-0.14.1\`). Ready-made wrapper
+scripts live in `scripts/zig-cross/` — they rewrite the target triple to zig's
+`x86_64-linux-gnu`, drop the `-mtune=generic` that zig rejects, change
+`-march=x86-64` to `-march=x86_64`, and add `-target x86_64-linux-gnu` when
+rustc invokes the linker (rustc does not pass a target there). If zig lives
+somewhere else, adjust the `zig.exe` path at the end of each `.ps1`.
 
-Then point the environment variables at the wrapper
+Point the environment variables at the wrappers
 (`CC_x86_64_unknown_linux_gnu` / `CXX_…` / `AR_…` and
 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER`):
 
 ```bash
+ZCROSS="scripts/zig-cross"   # 本仓库自带，转成绝对路径亦可
+export CXX_x86_64_unknown_linux_gnu="$ZCROSS/zigcxx.cmd"
+export AR_x86_64_unknown_linux_gnu="$ZCROSS/zigar.cmd"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$ZCROSS/zigld.cmd"
 cargo build --release -p agent2api-providers --target x86_64-unknown-linux-gnu
 node scripts/pack.mjs --target x86_64-unknown-linux-gnu --skip-build
 ```

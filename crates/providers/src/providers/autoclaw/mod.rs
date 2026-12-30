@@ -628,13 +628,41 @@ impl Provider for AutoClawProvider {
                         primary: "token", embedded_browser: false, manual_callback: false,
                     }),
                 }),
-                "login.sms.send" | "login.sms-send" => {
+                // 新名是主程序短信登录会话的契约调用（对齐 loomy）：返回值必须带
+                // status 标签与有效时间，deviceId 作为 ticket 原样回传，verify 从
+                // ticket 里取回；旧名保持裸 {deviceId} 形状供既有 API 端点使用。
+                "login.sms.send" => {
+                    let phone = payload.get("phone").and_then(Value::as_str).unwrap_or("");
+                    let ticket = login::send_code(region, phone)
+                        .await
+                        .map_err(GatewayError::into_message)?;
+                    Ok(serde_json::json!({
+                        "status": "sent",
+                        "ticket": ticket,
+                        "retryAfterSeconds": 60,
+                        "expiresAfterSeconds": 300,
+                    }))
+                }
+                "login.sms-send" => {
                     let phone = payload.get("phone").and_then(Value::as_str).unwrap_or("");
                     login::send_code(region, phone)
                         .await
                         .map_err(GatewayError::into_message)
                 }
-                "login.sms.verify" | "login.sms-verify" => {
+                "login.sms.verify" => {
+                    let phone = payload.get("phone").and_then(Value::as_str).unwrap_or("");
+                    let code = payload.get("code").and_then(Value::as_str).unwrap_or("");
+                    let device_id = payload
+                        .pointer("/ticket/deviceId")
+                        .and_then(Value::as_str);
+                    let name = payload.get("name").and_then(Value::as_str);
+                    let account = login::login_with_code(region, phone, code, device_id, name)
+                        .await
+                        .map_err(GatewayError::into_message)?;
+                    serde_json::to_value(account)
+                        .map_err(|error| format!("登录结果无法序列化: {error}"))
+                }
+                "login.sms-verify" => {
                     let phone = payload.get("phone").and_then(Value::as_str).unwrap_or("");
                     let code = payload.get("code").and_then(Value::as_str).unwrap_or("");
                     let device_id = payload.get("deviceId").and_then(Value::as_str);
