@@ -80,6 +80,33 @@ node scripts/pack.mjs --skip-build --target aarch64-unknown-linux-gnu
 mingw / osxcross / musl 工具链，把它塞进来只会多出一个注定失败的分支。
 多平台构建是 CI 矩阵的职责（`.github/workflows/build.yml`，每个平台一个 job）。
 
+### 在 Windows 本地交叉构建 Linux（x86_64-unknown-linux-gnu）
+
+需要 Rust 目标、zig 作为 C 编译器与链接器（替代 linux 交叉 gcc/ld）：
+
+```bash
+rustup target add x86_64-unknown-linux-gnu
+```
+
+下载 zig（例如 0.14.1 的 `zig-x86_64-windows-0.14.1.zip`，校验 sha256 后解压），
+写一个包装脚本做两件事：把 `x86_64-unknown-linux-gnu` 转成 zig 接受的
+`x86_64-linux-gnu`，去掉 zig 不认的 `-mtune=generic`、把 `-march=x86-64` 转成
+`-march=x86_64`；rustc 作为 linker 调用时参数不带 target，需补 `-target x86_64-linux-gnu`。
+
+然后指定环境变量（`CC_x86_64_unknown_linux_gnu` / `CXX_…` / `AR_…` 指向包装脚本，
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` 指向同一包装脚本）：
+
+```bash
+cargo build --release -p agent2api-providers --target x86_64-unknown-linux-gnu
+node scripts/pack.mjs --target x86_64-unknown-linux-gnu --skip-build
+```
+
+产物为 ELF 64-bit x86-64 动态链接可执行文件，zip 输出到
+`dist/agent2api-providers-<version>-x86_64-unknown-linux-gnu.zip`。
+本次实测产物引用的 GLIBC 符号最高为 `GLIBC_2.28`，可运行于 `debian:bookworm-slim`
+（glibc 2.36）；发布前仍建议用 CI 在 Ubuntu 22.04 上的产物复核一次。
+
+
 ## 每个平台都需要自己的包
 
 插件是网关直接启动的原生可执行文件，因此每个操作系统与架构的组合都需要

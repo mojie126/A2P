@@ -81,6 +81,37 @@ compilation — that needs mingw / osxcross / musl toolchains, and folding them
 in would add a branch that can only fail. Multiple platforms are the CI
 matrix's job (`.github/workflows/build.yml`, one job per platform).
 
+### Cross-compiling Linux (x86_64-unknown-linux-gnu) from Windows
+
+You need the Rust target plus zig as the C compiler and linker (instead of a
+Linux cross gcc/ld):
+
+```bash
+rustup target add x86_64-unknown-linux-gnu
+```
+
+Download zig (for example `zig-x86_64-windows-0.14.1.zip`, verify its sha256,
+then unzip) and wrap it in a small script that: rewrites
+`x86_64-unknown-linux-gnu` to zig's `x86_64-linux-gnu`, drops the
+`-mtune=generic` that zig rejects, changes `-march=x86-64` to `-march=x86_64`,
+and adds `-target x86_64-linux-gnu` when rustc invokes it as the linker (rustc
+does not pass a target there).
+
+Then point the environment variables at the wrapper
+(`CC_x86_64_unknown_linux_gnu` / `CXX_…` / `AR_…` and
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER`):
+
+```bash
+cargo build --release -p agent2api-providers --target x86_64-unknown-linux-gnu
+node scripts/pack.mjs --target x86_64-unknown-linux-gnu --skip-build
+```
+
+The result is an ELF 64-bit x86-64 dynamically linked executable, packed into
+`dist/agent2api-providers-<version>-x86_64-unknown-linux-gnu.zip`. The binary
+built here references GLIBC symbols up to `GLIBC_2.28`, so it runs on
+`debian:bookworm-slim` (glibc 2.36); before release, still double-check with
+the CI build on Ubuntu 22.04.
+
 ## Every platform needs its own package
 
 A plugin is a native executable that the gateway starts directly, so each
