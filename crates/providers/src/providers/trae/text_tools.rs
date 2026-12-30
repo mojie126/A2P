@@ -1314,4 +1314,35 @@ mod tests {
             assert_eq!(calls[0].name, "ToolSearch");
         }
     }
+
+    #[test]
+    fn recovers_bracket_delimited_dsml_tags() {
+        // 复现会话 4f179683 第 863 行：模型把 DSML 分隔符写成 `<[DSML] ...>` 方括号形态
+        let input = concat!(
+            "<[DSML] calls>\n",
+            "<[DSML] invoke name=\"Read\">\n",
+            "<[DSML] parameter name=\"file_path\" string=\"true\">e:\\yysls\\shiyin\\README.md</[DSML] parameter>\n",
+            "<[DSML] parameter name=\"limit\" string=\"false\">10</[DSML] parameter>\n",
+            "<[DSML] parameter name=\"offset\" string=\"false\">139</[DSML] parameter>\n",
+            "</[DSML] invoke>\n",
+            "<[DSML] invoke name=\"Grep\">\n",
+            "<[DSML] parameter name=\"-n\" string=\"false\">true</[DSML] parameter>\n",
+            "<[DSML] parameter name=\"pattern\" string=\"true\">power_guard|PowerGuard</[DSML] parameter>\n",
+            "</[DSML] invoke>\n",
+            "</[DSML] calls>"
+        );
+        let allowed = ["ToolSearch", "DeferExecuteTool", "Read", "Grep"];
+        for step in [0, 1, 5, 13] {
+            let (text, calls, trunc) = run_chunks(input, &allowed, step);
+            assert!(!trunc, "step={step}");
+            assert_eq!(text, "", "step={step}");
+            assert_eq!(calls.len(), 2, "step={step}");
+            assert_eq!(calls[0].name, "Read");
+            assert_eq!(calls[0].arguments["file_path"], "e:\\yysls\\shiyin\\README.md");
+            assert_eq!(calls[0].arguments["limit"], 10);
+            assert_eq!(calls[0].arguments["offset"], 139);
+            assert_eq!(calls[1].name, "Grep");
+            assert_eq!(calls[1].arguments["pattern"], "power_guard|PowerGuard");
+        }
+    }
 }

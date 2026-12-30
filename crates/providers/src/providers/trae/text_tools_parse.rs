@@ -26,8 +26,9 @@ pub enum BlockParse {
     Truncated,
 }
 
+/// 标记分隔符：半角/全角竖线，以及方括号包裹的 `[DSML]` 变体
 fn is_pipe(ch: char) -> bool {
-    ch == '|' || ch == '｜'
+    ch == '|' || ch == '｜' || ch == '[' || ch == ']'
 }
 
 pub fn skip_ws(s: &str, i: usize) -> usize {
